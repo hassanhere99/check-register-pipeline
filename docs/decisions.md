@@ -339,3 +339,69 @@ Options considered:
 Chosen: the third. The difference is written into `detail` (sum, printed total, difference, row count). The check runs only when the method read every page of the file (`pages_extracted` equals `pages`): a text run that skipped a scanned page, or an OCR run on only the scanned pages, would otherwise always "fail" for a reason that is not an error. Those files are counted in the summary as not compared. Year-to-date registers: `rows_extracted` keeps a payment once, so `source_sha256` points at the newest file that held it. Checking the older file against that column would flag it every time. The table `file_rows` (source_sha256, row_id, extract_method, page, seq) records every file a row appeared in, written by all three methods in the same transaction as `rows_extracted`. The total check and the out-of-order check read a file's rows from `file_rows`. Row checks still run on `rows_extracted`, once per payment. A database staged before this change has an empty `file_rows`, so re-run extract with `--force` there. The out-of-order check works the same way, as a share and not a count: it needs at least 5 numeric check numbers, and flags when more than 20% of the steps go down. Registers sorted by vendor or fund will flag, which is true to the data, and the limit is a starting guess to tune on real files.
 
 Status: PROPOSED, owner to confirm
+
+### 31. Compare only the pages that are in the gold set
+
+Options considered:
+- Compare every extracted row against the gold rows: simple, but a method that read 200 pages would score a precision of 5% when only 5 pages are labelled, because the other 195 pages' rows have no gold row to match.
+- Compare per file: still wrong, a labelled file has unlabelled pages.
+- Compare only the (source_sha256, page) pairs that appear in `gold_rows.csv`, and only those a method actually ran on.
+
+Chosen: the third. A page is either fully labelled or not at all (the labelling guide says so), so every extracted row on a gold page is either matched or a real extra. "Ran on" comes from `ocr_pages` for OCR and `llm_calls` for the LLM. Text records files, not pages, so every gold page of a file text processed counts. That means a scanned page counts against text with zero rows, which is the right outcome. OCR, which by default reads only scanned pages, is not penalised for text pages it never saw. The table shows `gold_pages` and `pages` side by side, so a method scored on 10 of 40 pages is visible. Rows are read from `file_rows`, so a payment repeated in a year-to-date file is found in each file it was printed in.
+
+Status: PROPOSED, owner to confirm
+
+### 32. Matching extracted rows to gold rows: exact first, then a fuzzy fallback
+
+Options considered:
+- Exact match on (payment_date, check_number, amount) only: clear, but one misread digit turns one error into two (a missing row and an extra row), and precision and recall both drop for a single mistake. It also cannot tell "wrong amount" from "row not found".
+- Optimal assignment (Hungarian algorithm) over a similarity score: finds the best global pairing, but needs a scipy-sized dependency and is harder to explain than the problem needs.
+- Two steps, greedy and one to one. Step 1: exact key match. Step 2, for what is left: a pair is a candidate if the date or the amount agrees and either both agree or the vendor similarity (rapidfuzz ratio on whitespace and case normalised names) is at least 80. Candidates are taken best first (more agreeing fields, then higher similarity).
+
+Chosen: the third. Each gold row and each extracted row is used once, so two identical printed payments need two extracted rows (decision 18). A misread amount is then a matched row with a failed amount field, which is what the owner wants to see. Pairs found in step 2 are counted (`fallback_matched` in the code), because a lot of them means the extractor is close but not exact. Weak spots: the 80 threshold is a guess, and a missed payment with the same date and a similar vendor as another payment can be paired with the wrong row. At 50 rows this is rare and the mismatch CSV shows every pair so it can be checked by eye.
+
+Status: PROPOSED, owner to confirm
+
+### 33. Amounts must be exactly equal
+
+Options considered:
+- A tolerance (a cent, or 0.1%): forgives rounding, but the errors worth finding are one wrong digit, and a tolerance hides the small ones.
+- Compare as float: never. 0.1 + 0.2 is not 0.3.
+- Decimal equality, no tolerance.
+
+Chosen: the third. Gold amounts are typed with 2 decimals and extracted amounts are `DECIMAL(18,2)`, so equal means equal. Vendor names are the only field normalised, and only for whitespace and case, so a dropped period or a misread letter still counts as an error. Check numbers are compared as strings (leading zeros matter), dates as dates.
+
+Status: PROPOSED, owner to confirm
+
+### 34. Cost per page has a different unit for each method
+
+Options considered:
+- Convert everything to dollars: OCR runs on the owner's machine, so a dollar figure would need an invented hourly rate for the machine, and it would look more precise than it is.
+- Report only the LLM cost: honest, but leaves the comparison between methods blank.
+- Report each method in its own unit, labelled in a `cost_unit` column.
+
+Chosen: the third. LLM: tokens from `llm_calls` for the gold pages times the prices from `.env` (decision 28), divided by pages evaluated, in USD. If either price is blank the cell says "price not set". OCR: mean `ocr_seconds` per page from `ocr_pages`. Text: "~0", compute only. This does not make the three comparable in one number. It says how much each costs in what it really consumes. Known limits: `llm_calls` keeps every call across re-runs (`--force`), so a page processed twice is counted at twice the cost. Retries inside one run are real spend and are counted. The cost is measured on the gold pages only, so it is a sample of the register's layout.
+
+Status: PROPOSED, owner to confirm
+
+### 35. The tiered estimate: text first, LLM for pages that fail validation
+
+Options considered:
+- Do not estimate, only report each method alone: leaves out the question the pipeline is built to answer, whether paying for the LLM everywhere is needed.
+- Run the router for real and score it: more exact, but it is another extraction mode to build and explain, and the gold set is too small to tell it apart from the estimate.
+- Estimate from existing results: tiered cost per page = share of gold pages where text failed validation times the LLM cost per page (text costs ~0).
+
+Chosen: the third, printed under the table and added to the CSV as the row `tiered_estimate`, always labelled an estimate from the gold pages only. A gold page counts as failed if any of its text rows failed a row check, or its file failed a file check (the file checks cannot say which page is wrong, so every gold page of the file is counted), or text found no rows on it (a scanned page, which a router would see as having no text layer). It uses only the gold pages that both text and the LLM processed, so the share and the LLM cost come from the same pages. It says nothing about accuracy after the switch: a page that text got wrong but passed validation stays wrong, and the estimate does not show it. Compare the recall and accuracy of the text row to see that risk.
+
+Status: PROPOSED, owner to confirm
+
+### 36. Why about 50 gold rows is a starting point, and what it cannot tell you
+
+Options considered:
+- Label whole registers (thousands of rows): a better estimate, and days of typing by one person, with typing errors of its own.
+- Label a few dozen rows and chase only the failures.
+- Label about 50 rows chosen on purpose to include hard cases: a scan, a wrapped vendor, a page break, a void.
+
+Chosen: the third, as a start. It is enough to find out whether the pipeline works at all and where it breaks, and the mismatch CSV turns each failure into something to fix. It cannot give a trustworthy percentage. With 50 rows, a measured accuracy of 96% is consistent with a true value anywhere from roughly 86% to 99% (a 95% interval for a proportion, wider than most people expect), and a difference of a few points between two methods is noise. The hard cases are over-represented on purpose, so the scores are lower than the register as a whole would give, and they cannot be read as the error rate of the full dataset. All rows come from a few files, so they say nothing about agencies and layouts not in the sample. Read the table as "method A fails on these kinds of pages", not as a score to quote. To get a number worth quoting, label more pages at random from each agency, separate from the hard-case set. The gold set is typed by one person, so some gold rows may be wrong: when a mismatch looks like an extractor error, check the PDF before fixing the extractor.
+
+Status: PROPOSED, owner to confirm
