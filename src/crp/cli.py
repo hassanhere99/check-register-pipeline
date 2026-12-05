@@ -7,9 +7,11 @@ from typing import Annotated
 import typer
 
 from crp import evaluate as ev
+from crp import load_bq
 from crp.agencies import check_agencies, final_agency_ids, read_agencies
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
+from crp.export import ExportError, export_all
 from crp.extract.llm import make_extractor
 from crp.extract.ocr import DEFAULT_DPI
 from crp.extract.runner import run_llm, run_ocr, run_text
@@ -226,6 +228,74 @@ def match(
             err=True,
         )
     typer.echo(f"review pairs (not merged): {s['review_pairs']}, see table vendor_review_pairs")
+
+
+def _export(settings) -> dict:
+    """Write the three Parquet files from state.duckdb. Exits with 2 if the data is not ready."""
+    if not settings.agencies_csv.exists():
+        typer.echo(f"No agency master at {settings.agencies_csv}.", err=True)
+        raise typer.Exit(2)
+    names = {a["agency_id"]: a["name"] for a in read_agencies(settings.agencies_csv)}
+    manifest = Manifest(settings.db_path)
+    try:
+        Staging(manifest.con)
+        if not manifest.con.execute("SELECT count(*) FROM rows_final").fetchone()[0]:
+            typer.echo("rows_final is empty. Run `crp finalize` and `crp match` first.", err=True)
+            raise typer.Exit(2)
+        try:
+            return export_all(manifest.con, settings.export_dir, names)
+        except ExportError as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(2) from None
+    finally:
+        manifest.close()
+
+
+@app.command()
+def export() -> None:
+    """Write data/export/{payments,vendors,vendor_aliases}.parquet, one row per payment."""
+    files = _export(get_settings(require_email=False))
+    for path, n in files.values():
+        typer.echo(f"{path}: {n} rows")
+
+
+@app.command()
+def load(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Export and print the plan. No BigQuery, no login")
+    ] = False,
+) -> None:
+    """Export, then replace the BigQuery tables with load jobs (sandbox: no DML, no streaming)."""
+    settings = get_settings(require_email=False)
+    files = _export(settings)
+    counts = {name: n for name, (_, n) in files.items()}
+    if dry_run:
+        typer.echo(
+            f"DRY RUN, nothing sent. Target: "
+            f"{settings.gcp_project or '<GCP_PROJECT not set>'}.{settings.bq_dataset} "
+            f"({settings.bq_location})"
+        )
+        for line in load_bq.dry_run_lines(counts, settings.bq_partitioning):
+            typer.echo(line)
+        return
+    if not settings.gcp_project:
+        typer.echo("Set GCP_PROJECT in .env.", err=True)
+        raise typer.Exit(2)
+    if settings.bq_partitioning == "month":
+        typer.echo(f"WARNING {load_bq.PARTITION_WARNING}", err=True)
+    client = load_bq.make_client(settings.gcp_project)
+    try:
+        loaded = load_bq.load_tables(
+            client, settings.gcp_project, settings.bq_dataset, settings.bq_location,
+            {name: path for name, (path, _) in files.items()}, counts, settings.bq_partitioning,
+        )  # fmt: skip
+    except load_bq.LoadError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(f"Loaded into {settings.gcp_project}.{settings.bq_dataset}:")
+    for name, n in loaded.items():
+        typer.echo(f"  {name}: {n} rows (table metadata)")
+    typer.echo(load_bq.SANDBOX_NOTE)
 
 
 @agencies_app.command("check")

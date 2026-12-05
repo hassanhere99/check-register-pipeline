@@ -495,3 +495,76 @@ Options considered:
 Chosen: the second. `agencies.csv` is the one place for agency names and aliases, and `sources.csv` and `rows_final` only carry `agency_id`. The separator was changed from `|` to `;` (the file was not read by any code yet). `crp agencies check` fails on a missing or duplicate `agency_id`, a missing name, a name or alias that belongs to two agencies, any `agency_id` in `sources.csv` that is not in the master, and any `agency_id` in `rows_final` that is not in the master. The check reads files and one table and changes nothing. To map to a real master later: add columns such as `nces_id` (school districts, from the NCES Common Core of Data) and `census_gov_id` (the Census Bureau's government unit identifier, which covers counties, cities and special districts), plus `state` and `type`. The internal `agency_id` stays as the key, so no existing row changes, and the public ids are what a user would join to other public data (enrolment, population, finance surveys). Those ids are not added now because they have to be looked up and checked one by one, and the check does not yet know what a correct one looks like.
 
 Status: PROPOSED, owner to confirm
+
+## PR 6: BigQuery load and README
+
+### 45. One row per payment in the load set: keep the copy from the newest file
+
+Options considered:
+- Load `rows_final` as it is: nothing to decide, but a year-to-date register repeats every earlier payment in each new file, so a sum over the table counts those payments several times. The reader would have to know to dedupe.
+- Keep the first file's copy (oldest): stable once loaded, but it keeps the version of a row from before any correction in a later file.
+- Keep the copy from the newest file by `files.fetched_at` in the manifest, ties broken by the larger `source_sha256`. Record in `n_source_files` how many files the payment appeared in.
+
+Chosen: the third. A later register is the more likely one to carry a corrected spelling or a fixed row, and the tie-break makes the result independent of row order (a test checks that a larger hash loses to a later fetch time, and wins only on a tie). `n_source_files` keeps the information the dedupe would otherwise throw away: it shows how much of the data is repeats and which payments have been seen in several files. A file that is not in the manifest sorts as the oldest. A file fetched from several URLs uses its latest fetch time. Weak spots: `fetched_at` is when we downloaded the file, not when the agency published it, so a backfill crawl of old files can make an old register look newest. `row_id` collisions (decision 18) are not fixed here: two real payments with the same key and the same occurrence number in two files are treated as one. The export stops if any row has no `vendor_id`, so `crp match` has to run first.
+
+Status: PROPOSED, owner to confirm
+
+### 46. Parquet as the load format
+
+Options considered:
+- CSV: readable by anything, but types are guessed or must be spelled out, dates and amounts depend on text formats, and quoting of vendor names with commas and quotes is a source of silent damage.
+- JSON lines: keeps types better than CSV, bigger files, and no decimal type, so an amount is a float or a string.
+- Parquet written by DuckDB (`COPY ... TO ... (FORMAT PARQUET)`), with every column cast to an explicit type first.
+
+Chosen: Parquet. The file carries its own types: `DECIMAL(18, 2)` loads as NUMERIC, so amounts never pass through a float (decision 17), DATE stays a date, and the timestamp is written with a time zone so BigQuery reads it as TIMESTAMP and not DATETIME. DuckDB can write it with one statement and no new dependency. The BigQuery client loads the file straight from disk with `load_table_from_file`, so `pyarrow` is not needed. The cost is that a human cannot open the file in a text editor. The types are written once, in `export.py`, and the load job schema is built from the same list, so the two cannot drift. The files go to `data/export/`, which is gitignored.
+
+Status: PROPOSED, owner to confirm
+
+### 47. WRITE_TRUNCATE full reload, and what changes once billing is on
+
+Options considered:
+- Incremental load (append only new rows): cheap on a big table, but on the sandbox it means DML or an append job that can duplicate rows when a load is repeated, and it cannot fix a row that changed.
+- `MERGE` on `row_id`: the right tool for upserts, and not available in the sandbox (no DML).
+- Full reload: every `crp load` replaces each table with a load job and `WRITE_TRUNCATE`.
+
+Chosen: the full reload. The sandbox allows load jobs and nothing that changes rows, and the data here is small (thousands to a few hundred thousand rows), so reloading everything is fast and has no state to get wrong. It is idempotent: running it twice gives the same tables, and a change in extraction or matching reaches BigQuery by loading again. A failed load job leaves the old table in place. The cost is that the whole file is sent every time. Once billing is enabled and the table is large, there are two better options. `MERGE` into the payments table from a staging table, keyed on `row_id`, which also lets a later file correct an earlier row. Or partition replacement: load only the months that changed into their partition (`table$202403` with `WRITE_TRUNCATE`), which is a load job and so works with or without DML. Both need a rule for how to find the changed rows, for example by `loaded_at` or by the files fetched since the last load. That rule is not built. Sandbox tables expire after 60 days, so a full reload is also how the data comes back.
+
+Status: PROPOSED, owner to confirm
+
+### 48. No partitioning by default in the sandbox, month partitioning when billing is on
+
+Options considered:
+- No partitioning: simplest, and fine for a table this small. A date filter scans the whole table, which is a few megabytes. Clustering (decision 49) still applies.
+- Daily partitions: the finest filter, but registers are posted by check run, so many days have no rows, and a few years of five agencies would be over a thousand partitions each holding a few kilobytes. Tiny partitions do not make queries cheaper.
+- Monthly partitions on `payment_date`: a few dozen partitions for several years, and the partition filter works for the usual question ("spend in a quarter or a year"). Setting `BQ_PARTITIONING=month` does this.
+
+Chosen: no partitioning by default (`BQ_PARTITIONING=none`), month as an option. The reason is partition expiration. In the sandbox every partition expires after 60 days, and the expiration is counted from the partition's own date, not from the load time. A table partitioned on a date column is partitioned by the value in that column, so a payment from March 2021 goes into the 2021-03 partition, which is already past 60 days and is dropped right after it is created. The registers here run from about 2020 to 2026, so a month-partitioned load in the sandbox would succeed and then lose almost every row. This is from the BigQuery documentation on partitioned tables (https://cloud.google.com/bigquery/docs/managing-partitioned-tables). Not partitioning by `payment_date` avoids it, because the table-level 60 day expiry then applies to the whole table and the rows stay until it expires. Registers are a small dataset and the saving from pruning is a few megabytes, so nothing real is lost.
+
+Switch to month when billing is enabled and the table is large enough that pruning matters (hundreds of megabytes or more, or queries that are billed by bytes scanned). In month mode `crp load` leaves the partition expiration unset (never expires) and prints a warning that this only works with billing on. The sandbox does not honour the unset value.
+
+Two guards are in the code. After every load, `crp load` compares the row count BigQuery reports for each table with the number of rows exported, and exits with an error naming the table and both counts if BigQuery has fewer. Partition expiration is the first thing to check. And switching modes means dropping the table first (`bq rm -t project.dataset.payments`): `crp load` refuses to load over a payments table whose partitioning differs from `BQ_PARTITIONING`, and says so. I did not rely on `WRITE_TRUNCATE` to change the partitioning of an existing table. A load with a different partition setup may be rejected by BigQuery, or may be accepted, and this way the result is the same either way.
+
+Status: PROPOSED, owner to confirm
+
+### 49. Cluster payments by agency_id, then vendor_id
+
+Options considered:
+- No clustering: simplest.
+- Cluster by `payment_date` only: month partitioning (decision 48) already covers it when it is on, and it is not the column most queries group on.
+- Cluster by `agency_id`, `vendor_id`: the two columns most queries filter or group on after the date. Order matters, since BigQuery sorts by the first column, then the second inside it.
+- Cluster by `vendor_canonical`: matches the cross-agency question, but it is a long text column, and the id is the cleaner key.
+
+Chosen: `agency_id`, `vendor_id`. The questions this table exists for are "what did this agency pay" and "what did this agency pay this vendor". `agency_id` has few values (five now) and `vendor_id` has many, so putting the small one first means each agency's rows sit together, and inside an agency each vendor's rows do. The top-vendors query across agencies groups on `vendor_canonical` and does not benefit. Clustering does not expire anything, so it is safe in the sandbox (decision 48). On a table this small the saving is probably too small to see in a dry run, so the benefit is not measured. It costs nothing to add, since the load job sets it when it creates the table. `vendors` and `vendor_aliases` are small lookup tables and are neither partitioned nor clustered.
+
+Status: PROPOSED, owner to confirm
+
+### 50. Authenticate with Application Default Credentials
+
+Options considered:
+- A service account key file: works anywhere, but it is a long-lived secret that can end up in a repo, a backup or a chat, and the sandbox does not need one.
+- A key or token in `.env`: same risk, and the code would have to pass it around.
+- Application Default Credentials: `gcloud auth application-default login` once on the machine, and `google-cloud-bigquery` finds the credentials by itself.
+
+Chosen: ADC. No secret is stored in the project, so none can be committed, and the code does not read a credential at all. The project and dataset names go in `.env` (`GCP_PROJECT`, `BQ_DATASET`, `BQ_LOCATION`), and those are not secret. For a scheduled job on a server the right version is a service account attached to the job or workload identity, which ADC also picks up without a code change. The cost is that a person has to log in on the machine that runs `crp load`, and the login expires and has to be repeated. `crp load --dry-run` never creates a client, so it works with no login, which also keeps the tests from needing one.
+
+Status: PROPOSED, owner to confirm
