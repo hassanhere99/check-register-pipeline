@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from crp.extract import ocr
+from crp.extract import llm, ocr
 from crp.extract.text_pdf import METHOD, extract_pdf
 from crp.manifest import Manifest
 from crp.staging import Staging
@@ -21,6 +21,8 @@ class Summary:
     pages_read: int = 0  # ocr and llm: pages actually sent to the method
     rows: int = 0
     rejects: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
 
     def line(self) -> str:
         out = (
@@ -29,6 +31,8 @@ class Summary:
         )
         if self.pages_read:
             out += f" pages_read={self.pages_read}"
+        if self.input_tokens or self.output_tokens:
+            out += f" input_tokens={self.input_tokens} output_tokens={self.output_tokens}"
         return out
 
 
@@ -103,4 +107,44 @@ def run_ocr(
         summary.pages_read += len(result.ocr_pages)
         summary.rows += len(result.rows)
         summary.rejects += len(result.rejects)
+    return summary
+
+
+def run_llm(
+    manifest: Manifest,
+    extractor: llm.LlmExtractor,
+    *,
+    agency: str | None = None,
+    force: bool = False,
+) -> Summary:
+    """llm_status: done, partial (a page failed after retries) or failed."""
+    staging = Staging(manifest.con)
+    summary = Summary()
+    for f in manifest.files_to_extract(agency, force, "llm_status"):
+        summary.files += 1
+        try:
+            result = extractor.extract_pdf(Path(f.raw_path), f.agency_id, f.sha256)
+        except Exception as e:  # e.g. a bad API key, or a PDF that cannot be opened
+            log.error("llm failed %s: %s", f.url, e)
+            manifest.set_status(f.url, f.sha256, "failed", "llm_status")
+            summary.failed += 1
+            continue
+        staging.replace_file(
+            f.sha256, llm.METHOD, result.rows, result.rejects,
+            pages=result.pages, scanned_pages=len(result.scanned_pages),
+            printed_total=result.printed_total,
+            pages_extracted=result.pages - len(result.failed_pages),
+        )  # fmt: skip
+        staging.add_llm_calls(f.sha256, result.calls)
+        status = "partial" if result.failed_pages else "done"
+        manifest.set_status(f.url, f.sha256, status, "llm_status")
+        log.info(
+            "llm %s %s: %d rows, %d rejects", status, f.url, len(result.rows), len(result.rejects)
+        )
+        summary.pages += result.pages
+        summary.pages_read += result.pages - len(result.failed_pages)
+        summary.rows += len(result.rows)
+        summary.rejects += len(result.rejects)
+        summary.input_tokens += sum(c.input_tokens for c in result.calls)
+        summary.output_tokens += sum(c.output_tokens for c in result.calls)
     return summary

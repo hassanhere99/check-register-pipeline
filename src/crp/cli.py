@@ -4,11 +4,12 @@ import typer
 
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
+from crp.extract.llm import make_extractor
 from crp.extract.ocr import DEFAULT_DPI
-from crp.extract.runner import run_ocr, run_text
+from crp.extract.runner import run_llm, run_ocr, run_text
 from crp.manifest import Manifest
 
-METHODS = ("text", "ocr")
+METHODS = ("text", "ocr", "llm")
 
 app = typer.Typer(help="check-register-pipeline", no_args_is_help=True)
 
@@ -40,7 +41,7 @@ def crawl(agency: str = typer.Option(None, "--agency", help="Only crawl this age
 
 @app.command()
 def extract(
-    method: str = typer.Option(..., "--method", help="Extraction method: text or ocr"),
+    method: str = typer.Option(..., "--method", help="Extraction method: text, ocr or llm"),
     agency: str = typer.Option(None, "--agency", help="Only extract this agency_id"),
     force: bool = typer.Option(False, "--force", help="Redo files that already have a status"),
     dpi: int = typer.Option(DEFAULT_DPI, "--dpi", help="ocr: render resolution"),
@@ -51,10 +52,13 @@ def extract(
         typer.echo(f"Unknown method {method!r}. Use one of: {', '.join(METHODS)}.", err=True)
         raise typer.Exit(2)
     settings = get_settings(require_email=False)  # extract makes no crawl requests
+    extractor = make_extractor(settings.llm_model) if method == "llm" else None
     manifest = Manifest(settings.db_path)
     try:
         if method == "ocr":
             summary = run_ocr(manifest, agency=agency, force=force, dpi=dpi, all_pages=all_pages)
+        elif extractor:
+            summary = run_llm(manifest, extractor, agency=agency, force=force)
         else:
             summary = run_text(manifest, agency=agency, force=force)
     finally:
