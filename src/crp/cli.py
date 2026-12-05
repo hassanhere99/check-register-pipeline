@@ -1,4 +1,6 @@
 import logging
+from datetime import date
+from decimal import Decimal
 
 import typer
 
@@ -8,6 +10,7 @@ from crp.extract.llm import make_extractor
 from crp.extract.ocr import DEFAULT_DPI
 from crp.extract.runner import run_llm, run_ocr, run_text
 from crp.manifest import Manifest
+from crp.validate import Rules, summarize, validate_all
 
 METHODS = ("text", "ocr", "llm")
 
@@ -66,3 +69,33 @@ def extract(
     typer.echo(summary.line())
     if summary.failed:
         raise typer.Exit(1)
+
+
+@app.command()
+def validate(
+    method: str = typer.Option(None, "--method", help="Only this method (default: every method)"),
+    min_date: str = typer.Option("2000-01-01", "--min-date", help="Earliest plausible date"),
+    max_date: str = typer.Option(None, "--max-date", help="Latest plausible date (default today)"),
+    tolerance: str = typer.Option("0.00", "--tolerance", help="Allowed gap to the printed total"),
+) -> None:
+    """Flag suspicious rows and files in the staging tables. Nothing is changed or deleted."""
+    if method and method not in METHODS:
+        typer.echo(f"Unknown method {method!r}. Use one of: {', '.join(METHODS)}.", err=True)
+        raise typer.Exit(2)
+    try:
+        rules = Rules(
+            min_date=date.fromisoformat(min_date),
+            max_date=date.fromisoformat(max_date) if max_date else None,
+            total_tolerance=Decimal(tolerance),
+        )
+    except ValueError as e:  # bad date; Decimal's InvalidOperation is not a ValueError
+        typer.echo(f"Bad option: {e}", err=True)
+        raise typer.Exit(2) from None
+    settings = get_settings(require_email=False)
+    manifest = Manifest(settings.db_path)
+    try:
+        validate_all(manifest.con, rules, method)
+        for line in summarize(manifest.con, method):
+            typer.echo(line)
+    finally:
+        manifest.close()
