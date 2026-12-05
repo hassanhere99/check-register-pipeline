@@ -47,10 +47,13 @@ Fill in `.env` (it is gitignored):
 | `MERGE_AT`, `REVIEW_AT` | match | Optional. Vendor name similarity, 0-100. Defaults 92 and 80. |
 | `GCP_PROJECT` | load | Your Google Cloud project id. |
 | `BQ_DATASET`, `BQ_LOCATION` | load | Optional. Defaults `check_registers` and `US`. |
+| `BQ_PARTITIONING` | load | Optional. `none` (default) or `month`. Use `month` only with billing on, see below. |
 
 ### BigQuery sandbox and login
 
 The load is written for the BigQuery sandbox: a Google Cloud project with no billing account. The sandbox has no DML (no INSERT, UPDATE, MERGE or DELETE) and no streaming, so `crp load` only uses load jobs, and tables expire after 60 days.
+
+Partitioning is off by default for that reason. In the sandbox a partition expires 60 days after its own date, not after the load, so a table partitioned on `payment_date` would lose every payment older than 60 days as it loads. `payments` is clustered by `agency_id` and `vendor_id` instead. Set `BQ_PARTITIONING=month` only once billing is enabled and the table is big enough for pruning to matter. To switch modes, drop the payments table first (`bq rm -t project.dataset.payments`), and `crp load` refuses to run until you do. After each load it compares BigQuery's row counts with the export and exits with an error if any table has fewer rows. Details in decision 48.
 
 1. Create a project in the Google Cloud console and open BigQuery in it. Do not add billing.
 2. Install the [gcloud CLI](https://cloud.google.com/sdk/docs/install) and run `gcloud auth application-default login`. The client library finds those credentials on its own. No key file is used or needed, and none should ever go in this repo.

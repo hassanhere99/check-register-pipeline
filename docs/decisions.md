@@ -531,14 +531,18 @@ Chosen: the full reload. The sandbox allows load jobs and nothing that changes r
 
 Status: PROPOSED, owner to confirm
 
-### 48. Partition payments by month on payment_date, not by day
+### 48. No partitioning by default in the sandbox, month partitioning when billing is on
 
 Options considered:
-- No partitioning: simplest, and fine for a table this small, but a date filter then scans the whole table.
-- Daily partitions: the default granularity, and the finest filter. For a small dataset it makes many tiny partitions. Registers are posted by check run, so many days have no rows, and a few years of five agencies would still be over a thousand partitions each holding a few kilobytes. BigQuery caps the number of partitions in a table (check the current limit in the docs), and tiny partitions do not make queries cheaper.
-- Monthly partitions on `payment_date`: a few dozen partitions for several years, each large enough to be worth skipping, and the partition filter still works for the usual question ("spend in a quarter or a year").
+- No partitioning: simplest, and fine for a table this small. A date filter scans the whole table, which is a few megabytes. Clustering (decision 49) still applies.
+- Daily partitions: the finest filter, but registers are posted by check run, so many days have no rows, and a few years of five agencies would be over a thousand partitions each holding a few kilobytes. Tiny partitions do not make queries cheaper.
+- Monthly partitions on `payment_date`: a few dozen partitions for several years, and the partition filter works for the usual question ("spend in a quarter or a year"). Setting `BQ_PARTITIONING=month` does this.
 
-Chosen: monthly. Queries on registers are by month, quarter and year, so nothing is lost by not being able to prune to a single day. With a table under a gigabyte, bytes scanned will be small either way, and the point of partitioning here is to build the habit and the query pattern (always filter on `payment_date`), not to save money. On the sandbox, the first 1 TiB of queries a month is free. If the data ever grows to years of many large agencies, daily would be worth revisiting.
+Chosen: no partitioning by default (`BQ_PARTITIONING=none`), month as an option. The reason is partition expiration. In the sandbox every partition expires after 60 days, and the expiration is counted from the partition's own date, not from the load time. A table partitioned on a date column is partitioned by the value in that column, so a payment from March 2021 goes into the 2021-03 partition, which is already past 60 days and is dropped right after it is created. The registers here run from about 2020 to 2026, so a month-partitioned load in the sandbox would succeed and then lose almost every row. This is from the BigQuery documentation on partitioned tables (https://cloud.google.com/bigquery/docs/managing-partitioned-tables). Not partitioning by `payment_date` avoids it, because the table-level 60 day expiry then applies to the whole table and the rows stay until it expires. Registers are a small dataset and the saving from pruning is a few megabytes, so nothing real is lost.
+
+Switch to month when billing is enabled and the table is large enough that pruning matters (hundreds of megabytes or more, or queries that are billed by bytes scanned). In month mode `crp load` leaves the partition expiration unset (never expires) and prints a warning that this only works with billing on. The sandbox does not honour the unset value.
+
+Two guards are in the code. After every load, `crp load` compares the row count BigQuery reports for each table with the number of rows exported, and exits with an error naming the table and both counts if BigQuery has fewer. Partition expiration is the first thing to check. And switching modes means dropping the table first (`bq rm -t project.dataset.payments`): `crp load` refuses to load over a payments table whose partitioning differs from `BQ_PARTITIONING`, and says so. I did not rely on `WRITE_TRUNCATE` to change the partitioning of an existing table. A load with a different partition setup may be rejected by BigQuery, or may be accepted, and this way the result is the same either way.
 
 Status: PROPOSED, owner to confirm
 
@@ -546,11 +550,11 @@ Status: PROPOSED, owner to confirm
 
 Options considered:
 - No clustering: simplest.
-- Cluster by `payment_date` only: redundant, the table is already partitioned by it.
+- Cluster by `payment_date` only: month partitioning (decision 48) already covers it when it is on, and it is not the column most queries group on.
 - Cluster by `agency_id`, `vendor_id`: the two columns most queries filter or group on after the date. Order matters, since BigQuery sorts by the first column, then the second inside it.
 - Cluster by `vendor_canonical`: matches the cross-agency question, but it is a long text column, and the id is the cleaner key.
 
-Chosen: `agency_id`, `vendor_id`. The questions this table exists for are "what did this agency pay" and "what did this agency pay this vendor". `agency_id` has few values (five now) and `vendor_id` has many, so putting the small one first means each agency's rows sit together, and inside an agency each vendor's rows do. The top-vendors query across agencies groups on `vendor_canonical` and does not benefit. On a table this small the saving is probably too small to see in a dry run, so the benefit is not measured. It costs nothing to add, since the load job sets it when it creates the table. `vendors` and `vendor_aliases` are small lookup tables and are neither partitioned nor clustered.
+Chosen: `agency_id`, `vendor_id`. The questions this table exists for are "what did this agency pay" and "what did this agency pay this vendor". `agency_id` has few values (five now) and `vendor_id` has many, so putting the small one first means each agency's rows sit together, and inside an agency each vendor's rows do. The top-vendors query across agencies groups on `vendor_canonical` and does not benefit. Clustering does not expire anything, so it is safe in the sandbox (decision 48). On a table this small the saving is probably too small to see in a dry run, so the benefit is not measured. It costs nothing to add, since the load job sets it when it creates the table. `vendors` and `vendor_aliases` are small lookup tables and are neither partitioned nor clustered.
 
 Status: PROPOSED, owner to confirm
 

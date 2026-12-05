@@ -4,7 +4,7 @@
 -- (decision 42), so the same company in two agencies has two vendor_id values but usually the same
 -- canonical name. Two different companies with the same name are grouped together here, so read
 -- the top rows before quoting them.
--- Dry-run first to see the bytes scanned (there is no date filter, so every partition is read):
+-- Dry-run first to see the bytes scanned (there is no date filter, so every row is read):
 --   bq query --use_legacy_sql=false --dry_run < sql/top_vendors_across_agencies.sql
 SELECT
   vendor_canonical,
