@@ -275,17 +275,23 @@ def load(
             f"{settings.gcp_project or '<GCP_PROJECT not set>'}.{settings.bq_dataset} "
             f"({settings.bq_location})"
         )
-        for line in load_bq.dry_run_lines(counts):
+        for line in load_bq.dry_run_lines(counts, settings.bq_partitioning):
             typer.echo(line)
         return
     if not settings.gcp_project:
         typer.echo("Set GCP_PROJECT in .env.", err=True)
         raise typer.Exit(2)
+    if settings.bq_partitioning == "month":
+        typer.echo(f"WARNING {load_bq.PARTITION_WARNING}", err=True)
     client = load_bq.make_client(settings.gcp_project)
-    loaded = load_bq.load_tables(
-        client, settings.gcp_project, settings.bq_dataset, settings.bq_location,
-        {name: path for name, (path, _) in files.items()},
-    )  # fmt: skip
+    try:
+        loaded = load_bq.load_tables(
+            client, settings.gcp_project, settings.bq_dataset, settings.bq_location,
+            {name: path for name, (path, _) in files.items()}, counts, settings.bq_partitioning,
+        )  # fmt: skip
+    except load_bq.LoadError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(1) from None
     typer.echo(f"Loaded into {settings.gcp_project}.{settings.bq_dataset}:")
     for name, n in loaded.items():
         typer.echo(f"  {name}: {n} rows (table metadata)")

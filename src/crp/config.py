@@ -34,6 +34,8 @@ class Settings:
     gcp_project: str = ""
     bq_dataset: str = "check_registers"
     bq_location: str = "US"
+    # "none" or "month" (decision 48). Month partitions expire in the sandbox, so none is default.
+    bq_partitioning: str = "none"
 
     @property
     def db_path(self) -> Path:
@@ -72,6 +74,13 @@ def _score(name: str, default: float) -> float:
         raise SystemExit(f"{name} must be a number, got {value!r}") from None
 
 
+def _partitioning() -> str:
+    value = os.environ.get("BQ_PARTITIONING", "").strip().lower() or "none"
+    if value not in ("none", "month"):
+        raise SystemExit(f"BQ_PARTITIONING must be none or month, got {value!r}")
+    return value
+
+
 def get_settings(require_email: bool = True) -> Settings:
     load_env()
     email = os.environ.get("CONTACT_EMAIL", "")
@@ -88,4 +97,5 @@ def get_settings(require_email: bool = True) -> Settings:
         gcp_project=os.environ.get("GCP_PROJECT", "").strip(),
         bq_dataset=os.environ.get("BQ_DATASET", "").strip() or "check_registers",
         bq_location=os.environ.get("BQ_LOCATION", "").strip() or "US",
+        bq_partitioning=_partitioning(),
     )
