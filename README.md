@@ -71,3 +71,20 @@ To build the gold set (details in `data/gold/README.md`):
 3. Copy values exactly as printed, amounts with 2 decimals, negative for voids.
 4. Include hard cases on purpose: a scan, a wrapped vendor, a page break, a void.
 5. Run `crp eval`, then read the mismatch CSV against the PDF before changing any code.
+
+## Stage 5: finalize and match
+
+```
+uv run crp finalize                  # one method per file -> rows_final
+uv run crp match                     # vendors, aliases and review pairs, inside each agency
+uv run crp match --scope global      # also merge the same name across agencies
+uv run crp agencies check            # agencies.csv against sources.csv and rows_final
+```
+
+`finalize` chooses the method for each file (decision 37) and rebuilds `rows_final`.
+`match` writes `vendors`, `vendor_aliases` and `vendor_review_pairs`, and sets `vendor_id` on
+`rows_final`. Run `finalize` before `match`, and again after any extraction change. Similarity
+thresholds are `MERGE_AT` and `REVIEW_AT` in `.env`.
+
+Before trusting the thresholds, read 20 rows of `vendor_review_pairs` and 20 vendors with more
+than one alias in `vendor_aliases`, and move `MERGE_AT` and `REVIEW_AT` only after that.

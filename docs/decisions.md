@@ -405,3 +405,93 @@ Options considered:
 Chosen: the third, as a start. It is enough to find out whether the pipeline works at all and where it breaks, and the mismatch CSV turns each failure into something to fix. It cannot give a trustworthy percentage. With 50 rows, a measured accuracy of 96% is consistent with a true value anywhere from roughly 86% to 99% (a 95% interval for a proportion, wider than most people expect), and a difference of a few points between two methods is noise. The hard cases are over-represented on purpose, so the scores are lower than the register as a whole would give, and they cannot be read as the error rate of the full dataset. All rows come from a few files, so they say nothing about agencies and layouts not in the sample. Read the table as "method A fails on these kinds of pages", not as a score to quote. To get a number worth quoting, label more pages at random from each agency, separate from the hard-case set. The gold set is typed by one person, so some gold rows may be wrong: when a mismatch looks like an extractor error, check the PDF before fixing the extractor.
 
 Status: PROPOSED, owner to confirm
+
+## PR 5: standardize, match vendors, link agencies
+
+### 37. Which method's rows become the final rows of a file
+
+Options considered:
+- Always use one method (say the LLM): simple, but pays for the model on every page, including clean text PDFs that the free method reads perfectly.
+- Merge rows from all methods (union, or vote per row): can recover a row one method missed, but mixes error types, and a payment two methods read slightly differently becomes two rows. Hard to explain and hard to audit.
+- Pick one method per file. Prefer a method whose rows sum to the printed total (`sum_vs_printed_total` passed in `validation_results`), in the order text, ocr, llm. If none passed, take text if it found rows, else ocr, else llm, and mark the file `unverified`.
+
+Chosen: the third. The printed total is the only check that is independent of how a method reads the page, so passing it is the best evidence we have that no row is missing or misread. The order is cheapest first, and the earlier method is only skipped when it fails. A method that found zero rows is never chosen, even if its total check passed (a register that prints 0.00 is not a register). The reason for the choice is stored on every row (`chosen_method`, `final_status` of `verified` or `unverified`), so nothing downstream has to guess. `rows_final` has one row per payment per file, copied from `file_rows`, so a year-to-date file that repeats earlier payments keeps them. A payment printed in two files therefore appears twice in `rows_final` with the same `row_id`. Decide how to dedupe in the load step. `crp finalize` deletes and rebuilds the whole table, so it is safe to rerun after any extraction or validation change, and it clears `vendor_id` (run `crp match` after it). Weak spots: a file where no method matches the total is still loaded, as `unverified`, and a method can match the total with two errors that cancel out.
+
+Status: PROPOSED, owner to confirm
+
+### 38. Vendor name normalisation, and why suffixes only come off the end
+
+Options considered:
+- No normalisation, match on the raw text: nothing is lost, but "ACME PAVING LLC" and "ACME PAVING, L.L.C." never meet.
+- Heavy normalisation (stemming, stop words, phonetic codes): merges more, but it also merges different companies, and each rule is harder to defend.
+- A short fixed recipe in one file (`standardize.py`): uppercase, delete periods and apostrophes (so "L.L.C." becomes "LLC" and "O'BRIEN" becomes "OBRIEN"), turn other punctuation into spaces, "&" into AND, expand six abbreviations (SVCS, SVC, ASSOC, MGMT, DEPT, INTL), then drop legal suffixes (INC, LLC, L L C, CO, CORP, CORPORATION, COMPANY, LTD, LP, LLP, PC, PLLC).
+
+Chosen: the third. Suffixes are removed only from the end, repeatedly ("ACME CO INC" becomes "ACME"), because a suffix word in the middle is part of the name: "CO OP SUPPLY" is not "OP SUPPLY" and "ACME CORP PAVING" is a different business from "ACME PAVING". A name that is only a suffix keeps it, so no vendor gets an empty name. `vendor_name_raw` is never changed, `vendor_name_norm` is a copy beside it. Known costs: removing LLC and INC treats "ACME INC" and "ACME LLC" as one vendor, and two unrelated companies that differ only by suffix will merge. "PC" at the end can be a real word ("IBM PC"). The lists are short on purpose and are meant to grow after reading real review pairs, not before.
+
+Status: PROPOSED, owner to confirm
+
+### 39. Thresholds are config, and they come from reading the review band
+
+Options considered:
+- Hard-code 90 or 95 because it looks right: quick, and the number will be quoted in an interview without a reason.
+- Tune on a labelled set of vendor pairs: the right method, but there is no labelled vendor set yet.
+- Two thresholds in config, `MERGE_AT` (default 92) and `REVIEW_AT` (default 80), and a table of pairs in between that a person reads.
+
+Chosen: the third. Scores of at least `MERGE_AT` merge, scores in `[REVIEW_AT, MERGE_AT)` go to `vendor_review_pairs` and are not merged, anything lower is ignored. The defaults are starting points, not findings. The owner should read about 20 review pairs and 20 merged pairs from real data (aliases of one vendor in `vendor_aliases`) and move the numbers if the review band is full of true duplicates (merge threshold too high) or the merged aliases contain different companies (too low). Short names are sensitive: one character in a 10 character name costs about 10 points, and two real companies such as "ACME PAVING AND SEALING" and "ACME PAVING AND STRIPING" score about 85. The settings are read from `.env` or the environment, and `match` prints the values it used.
+
+Status: PROPOSED, owner to confirm
+
+### 40. Blocking key: first 4 characters of the name, words sorted first
+
+Options considered:
+- Compare every pair of names: exact, but the work grows with the square of the vendor count. Fine for 500 names, not for 50,000.
+- Block on the first 4 characters of the normalised name, as written: cheap, but "PAVING ACME" and "ACME PAVING" land in different blocks even though the scorer (`token_sort_ratio`) would call them identical.
+- Block on the first 4 characters of the name with its words sorted alphabetically.
+
+Chosen: the third. It uses the same idea as the scorer, so word order does not matter to either. This is a small change from "first 4 characters of the name" and is the reason the test for "PAVING ACME" can pass. The names compared are all pairs inside one block (and one scope). What it misses: a typo in the first letters of the first sorted word ("AMARICAN PAVING" against "AMERICAN PAVING" are in different blocks and never scored, a test shows it), and a leading extra word that sorts first ("THE ACME" sorts as "ACME THE", which blocks with "ACME" but scores only 66, so it is not merged anyway). Blocking can only lose matches, never create wrong ones, so the cost is recall. A second pass with a different key (last 4 characters, or a phonetic code) would catch more and is not built. A block with thousands of names (a key like "CITY") would be slow, and the check for that is to print the largest block before the first real run.
+
+Status: PROPOSED, owner to confirm
+
+### 41. Union-find, and the risk of chaining
+
+Options considered:
+- Merge each name into its best match only: no chaining, but depends on the order pairs are seen and leaves two names that both score 100 against a third in different groups.
+- Hierarchical clustering with a distance cut: well known, but it needs a distance matrix and a dependency, and the cut has the same chaining problem under another name.
+- Union-find over every pair at or above `MERGE_AT`: every connected group becomes one vendor, no order effects, about 20 lines.
+
+Chosen: the third. The risk is chaining: A matches B, B matches C, so A and C merge even if A and C score below the threshold on their own. With names that differ by one character each, a long chain can end up holding names that are clearly different. A test builds a three name chain and shows A and C ending in one vendor. The mitigation is reading the merged aliases (`vendor_aliases`) for the vendors with the most names (`vendors.n_names`), and raising `MERGE_AT`. A review pair whose two names ended up merged through a third is dropped from `vendor_review_pairs`, because there is nothing left to decide there.
+
+Status: PROPOSED, owner to confirm
+
+### 42. Matching stays inside one agency by default
+
+Options considered:
+- Match across all agencies: finds the same vendor in several places, which is the question most users of this data ask ("who gets paid by many agencies").
+- Match inside each agency only: safe, but the same company in two agencies stays two vendors.
+- A flag: `crp match --scope agency|global`, default `agency`.
+
+Chosen: the flag, default `agency`. The same name in two places is not evidence of the same company. SMITH CONSTRUCTION in a Texas county and a Missouri school district are very likely two businesses, and a wrong merge is worse than a missed one: it quietly puts one company's payments on another's name, and nobody reviewing the data finds it. Inside one agency the same name is far more likely to be one payee. A test checks that two agencies with the same name stay apart by default and merge with `--scope global`. In global scope `vendors.agency_id` is null and the review pairs have no agency. Going from agency to global safely would need something besides the name (a state, an address, a tax id), which a check register does not have.
+
+Status: PROPOSED, owner to confirm
+
+### 43. vendor_id is a hash of the scope and the canonical name
+
+Options considered:
+- A counter (1, 2, 3...): short, but it changes whenever the data or the row order changes, so a vendor_id saved anywhere else points at a different vendor next time.
+- A hash of the canonical name only: stable, but two agencies with the same canonical name would share one id, which breaks decision 42.
+- A hash of the scope key (the agency_id, or "global") and the canonical name, first 16 hex characters of SHA-256.
+
+Chosen: the third. The canonical name is the most frequent normalised name in the cluster, ties broken alphabetically, so it does not depend on the order rows are read. The same data always gives the same ids, and a test shuffles the rows to show it. It is stable, not permanent: when new files change which spelling is most frequent, the canonical name changes and so does the id. A load step that keeps history should store the id with the date it was made, or keep a table of old ids. 16 hex characters (64 bits) is far more than the vendors of any one agency need to avoid a collision.
+
+Status: PROPOSED, owner to confirm
+
+### 44. The agency master, and how it would map to public ids
+
+Options considered:
+- Agency names typed into every source row: no master to maintain, and a spelling change breaks joins.
+- One master file (`agencies.csv`: `agency_id`, `name`, `aliases` separated by `;`) that everything else points to by `agency_id`.
+- A full reference table of public ids from the start: right in the end, but the five agencies here do not need it, and filling it wrongly is worse than leaving it empty.
+
+Chosen: the second. `agencies.csv` is the one place for agency names and aliases, and `sources.csv` and `rows_final` only carry `agency_id`. The separator was changed from `|` to `;` (the file was not read by any code yet). `crp agencies check` fails on a missing or duplicate `agency_id`, a missing name, a name or alias that belongs to two agencies, any `agency_id` in `sources.csv` that is not in the master, and any `agency_id` in `rows_final` that is not in the master. The check reads files and one table and changes nothing. To map to a real master later: add columns such as `nces_id` (school districts, from the NCES Common Core of Data) and `census_gov_id` (the Census Bureau's government unit identifier, which covers counties, cities and special districts), plus `state` and `type`. The internal `agency_id` stays as the key, so no existing row changes, and the public ids are what a user would join to other public data (enrolment, population, finance surveys). Those ids are not added now because they have to be looked up and checked one by one, and the check does not yet know what a correct one looks like.
+
+Status: PROPOSED, owner to confirm
