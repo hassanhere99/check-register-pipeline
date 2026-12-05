@@ -47,3 +47,27 @@ uv run crp validate --method llm --min-date 2015-01-01 --tolerance 0.00
 Each method writes to `rows_extracted` with its own `extract_method`. Calls to the model go to
 `llm_calls`, per-page OCR settings to `ocr_pages`, and check results to `validation_results`.
 Prices for cost figures are optional (`LLM_PRICE_IN_PER_MTOK`, `LLM_PRICE_OUT_PER_MTOK` in `.env`).
+
+## Stage 4: evaluate
+
+```
+uv run crp eval                                   # every method, data/gold/gold_rows.csv
+uv run crp eval --method text --method llm
+uv run crp eval --gold path/to/other_gold.csv
+```
+
+It compares each method with a hand-typed gold set, only on the pages that appear in that set.
+The table is printed and also written to `data/eval/eval_<timestamp>.csv`. Every disagreement
+(missing row, extra row, wrong field) goes to `data/eval/mismatches_<timestamp>.csv`. Below the
+table is a tiered estimate ("text first, LLM only for pages that fail validation"), based on the
+gold pages only. Cost per page needs `LLM_PRICE_IN_PER_MTOK` and `LLM_PRICE_OUT_PER_MTOK` in `.env`.
+
+To build the gold set (details in `data/gold/README.md`):
+
+1. Run the methods you want to compare first: `crp extract --method text`, `ocr`, `llm`, then
+   `crp validate`.
+2. Open real PDFs from `data/raw/` and add rows to `data/gold/gold_rows.csv`. Label every payment
+   line on a page, or none of it.
+3. Copy values exactly as printed, amounts with 2 decimals, negative for voids.
+4. Include hard cases on purpose: a scan, a wrapped vendor, a page break, a void.
+5. Run `crp eval`, then read the mismatch CSV against the PDF before changing any code.

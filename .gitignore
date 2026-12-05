@@ -8,3 +8,4 @@ data/raw/
 data/*.duckdb
 data/*.duckdb.wal
 .pr/
+data/eval/
