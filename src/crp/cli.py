@@ -4,6 +4,7 @@ import typer
 
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
+from crp.extract.runner import run_text
 from crp.manifest import Manifest
 
 app = typer.Typer(help="check-register-pipeline", no_args_is_help=True)
@@ -27,6 +28,27 @@ def crawl(agency: str = typer.Option(None, "--agency", help="Only crawl this age
     manifest = Manifest(settings.db_path)
     try:
         summary = Crawler(manifest, settings.raw_dir, settings.user_agent).run(sources)
+    finally:
+        manifest.close()
+    typer.echo(summary.line())
+    if summary.failed:
+        raise typer.Exit(1)
+
+
+@app.command()
+def extract(
+    method: str = typer.Option(..., "--method", help="Extraction method: text"),
+    agency: str = typer.Option(None, "--agency", help="Only extract this agency_id"),
+    force: bool = typer.Option(False, "--force", help="Redo files that already have a status"),
+) -> None:
+    """Pull payment rows out of PDFs in the manifest into the staging tables."""
+    if method != "text":
+        typer.echo(f"Unknown method {method!r}. Only 'text' exists so far.", err=True)
+        raise typer.Exit(2)
+    settings = get_settings()
+    manifest = Manifest(settings.db_path)
+    try:
+        summary = run_text(manifest, agency=agency, force=force)
     finally:
         manifest.close()
     typer.echo(summary.line())
