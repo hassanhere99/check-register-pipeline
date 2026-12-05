@@ -94,6 +94,50 @@ SCHEMA = [
         detail          VARCHAR NOT NULL
     )
     """,
+    # Stage 5. One row per payment per file, from the method chosen for that file (decision 37).
+    # Rebuilt by `crp finalize`. vendor_id is filled in by `crp match`.
+    """
+    CREATE TABLE IF NOT EXISTS rows_final (
+        row_id          VARCHAR NOT NULL,
+        agency_id       VARCHAR NOT NULL,
+        source_sha256   VARCHAR NOT NULL,
+        payment_date    DATE    NOT NULL,
+        check_number    VARCHAR NOT NULL,
+        vendor_name_raw VARCHAR NOT NULL,
+        vendor_name_norm VARCHAR NOT NULL,
+        amount          DECIMAL(18, 2) NOT NULL,
+        description     VARCHAR,
+        chosen_method   VARCHAR NOT NULL,
+        final_status    VARCHAR NOT NULL,
+        vendor_id       VARCHAR,
+        PRIMARY KEY (source_sha256, row_id)
+    )
+    """,
+    # Rebuilt by `crp match`.
+    """
+    CREATE TABLE IF NOT EXISTS vendors (
+        vendor_id       VARCHAR PRIMARY KEY,
+        canonical_name  VARCHAR NOT NULL,
+        agency_id       VARCHAR,
+        n_names         INTEGER NOT NULL,
+        n_rows          INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS vendor_aliases (
+        vendor_id        VARCHAR NOT NULL,
+        vendor_name_norm VARCHAR NOT NULL,
+        n_rows           INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS vendor_review_pairs (
+        a         VARCHAR NOT NULL,
+        b         VARCHAR NOT NULL,
+        score     DOUBLE  NOT NULL,
+        agency_id VARCHAR
+    )
+    """,
 ]
 # Columns added after the first release of a table. CREATE IF NOT EXISTS leaves old files alone.
 MIGRATIONS = [
