@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS files (
 """
 
 
+STATUS_COLUMNS = ("extract_status", "ocr_status", "llm_status")
+
+
 @dataclass
 class FileRow:
     url: str
@@ -84,25 +87,36 @@ class Manifest:
         )  # fmt: skip
         return True
 
-    def files_to_extract(self, agency_id: str | None, force: bool) -> list[FileRow]:
-        """PDFs not yet extracted (all PDFs with force), oldest first."""
+    def files_to_extract(
+        self, agency_id: str | None, force: bool, status_column: str = "extract_status"
+    ) -> list[FileRow]:
+        """PDFs whose status column is still empty (all PDFs with force), oldest first.
+
+        status_column is extract_status, ocr_status or llm_status, one per method.
+        """
+        assert status_column in STATUS_COLUMNS
         sql = (
             "SELECT url, agency_id, sha256, raw_path FROM files WHERE content_type_detected = 'pdf'"
         )
         params: list[str] = []
         if not force:
-            sql += " AND extract_status IS NULL"
+            sql += f" AND {status_column} IS NULL"
         if agency_id:
             sql += " AND agency_id = ?"
             params.append(agency_id)
         rows = self.con.execute(sql + " ORDER BY fetched_at", params).fetchall()
         return [FileRow(*r) for r in rows]
 
-    def set_extract_status(self, url: str, sha256: str, status: str) -> None:
+    def set_status(
+        self, url: str, sha256: str, status: str, column: str = "extract_status"
+    ) -> None:
+        assert column in STATUS_COLUMNS
         self.con.execute(
-            "UPDATE files SET extract_status = ? WHERE url = ? AND sha256 = ?",
-            [status, url, sha256],
+            f"UPDATE files SET {column} = ? WHERE url = ? AND sha256 = ?", [status, url, sha256]
         )
+
+    def set_extract_status(self, url: str, sha256: str, status: str) -> None:
+        self.set_status(url, sha256, status, "extract_status")
 
     def close(self) -> None:
         self.con.close()

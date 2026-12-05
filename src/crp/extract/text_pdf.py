@@ -96,11 +96,16 @@ class FileResult:
     rejects: list[RejectedRow] = field(default_factory=list)
     pages: int = 0
     scanned_pages: list[int] = field(default_factory=list)
-    printed_total: Decimal | None = None  # for PR 3 to check the row sum against
+    printed_total: Decimal | None = None  # validate.py checks the row sum against it
 
 
-def parse_page_text(text: str, page_no: int, result: FileResult, agency_id: str, sha256: str):
-    """Turn one page of text into drafts. Rejects and the grand total go into result."""
+def parse_page_text(
+    text: str, page_no: int, result: FileResult, agency_id: str, sha256: str, method: str = METHOD
+):
+    """Turn one page of text into drafts. Rejects and the grand total go into result.
+
+    The OCR method calls this too, with method="ocr", so both read lines by the same rules.
+    """
     drafts: list[_Draft] = []
     prev: _Draft | None = None  # the row a wrapped line would belong to
 
@@ -108,7 +113,7 @@ def parse_page_text(text: str, page_no: int, result: FileResult, agency_id: str,
         result.rejects.append(
             RejectedRow(
                 agency_id=agency_id, source_sha256=sha256, page=page_no,
-                raw_line=line.strip(), reason=reason, extract_method=METHOD,
+                raw_line=line.strip(), reason=reason, extract_method=method,
             )
         )  # fmt: skip
 
@@ -170,6 +175,31 @@ def parse_page_text(text: str, page_no: int, result: FileResult, agency_id: str,
     return drafts
 
 
+def count_occurrence(row: ExtractedRow, seen: dict[str, int]) -> None:
+    """Same key again inside one file: a second payment, see decision 18."""
+    n = seen[row.row_id] = seen.get(row.row_id, 0) + 1
+    if n > 1:
+        row.row_id = make_row_id(
+            row.agency_id, row.check_number, row.payment_date, row.amount, occurrence=n
+        )
+
+
+def drafts_to_rows(
+    drafts: list[_Draft], agency_id: str, sha256: str, method: str, seen: dict[str, int]
+) -> list[ExtractedRow]:
+    rows = []
+    for d in drafts:
+        row = ExtractedRow(
+            agency_id=agency_id, source_sha256=sha256, page=d.page,
+            payment_date=d.payment_date, check_number=d.check_number,
+            vendor_name=d.vendor, amount=d.amount, description=d.description,
+            extract_method=method, wrap_lines=d.wrap_lines,
+        )  # fmt: skip
+        count_occurrence(row, seen)
+        rows.append(row)
+    return rows
+
+
 def extract_pdf(path: Path, agency_id: str, sha256: str) -> FileResult:
     result = FileResult()
     seen: dict[str, int] = {}  # row_id -> how many times this file has produced it
@@ -180,17 +210,6 @@ def extract_pdf(path: Path, agency_id: str, sha256: str) -> FileResult:
                 result.scanned_pages.append(page_no)
                 continue
             text = page.extract_text() or ""
-            for d in parse_page_text(text, page_no, result, agency_id, sha256):
-                row = ExtractedRow(
-                    agency_id=agency_id, source_sha256=sha256, page=d.page,
-                    payment_date=d.payment_date, check_number=d.check_number,
-                    vendor_name=d.vendor, amount=d.amount, description=d.description,
-                    extract_method=METHOD, wrap_lines=d.wrap_lines,
-                )  # fmt: skip
-                n = seen[row.row_id] = seen.get(row.row_id, 0) + 1
-                if n > 1:  # same key again inside one file: a second payment, see decision 18
-                    row.row_id = make_row_id(
-                        agency_id, d.check_number, d.payment_date, d.amount, occurrence=n
-                    )
-                result.rows.append(row)
+            drafts = parse_page_text(text, page_no, result, agency_id, sha256)
+            result.rows += drafts_to_rows(drafts, agency_id, sha256, METHOD, seen)
     return result

@@ -20,6 +20,7 @@ SCHEMA = [
         amount          DECIMAL(18, 2) NOT NULL,
         description     VARCHAR,
         wrap_lines      INTEGER NOT NULL DEFAULT 0,
+        seq             INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (row_id, extract_method)
     )
     """,
@@ -41,23 +42,65 @@ SCHEMA = [
         pages           INTEGER NOT NULL,
         scanned_pages   INTEGER NOT NULL,
         printed_total   DECIMAL(18, 2),
+        pages_extracted INTEGER,
         PRIMARY KEY (source_sha256, extract_method)
     )
     """,
+    # OCR only: how each page was rendered and how long tesseract took.
+    """
+    CREATE TABLE IF NOT EXISTS ocr_pages (
+        source_sha256   VARCHAR NOT NULL,
+        page            INTEGER NOT NULL,
+        dpi             INTEGER NOT NULL,
+        ocr_seconds     DOUBLE  NOT NULL,
+        PRIMARY KEY (source_sha256, page)
+    )
+    """,
+    # One row per API call, kept across re-runs because every call was paid for.
+    """
+    CREATE TABLE IF NOT EXISTS llm_calls (
+        source_sha256   VARCHAR NOT NULL,
+        page            INTEGER NOT NULL,
+        extract_method  VARCHAR NOT NULL,
+        input_kind      VARCHAR NOT NULL,
+        model           VARCHAR NOT NULL,
+        input_tokens    INTEGER NOT NULL,
+        output_tokens   INTEGER NOT NULL,
+        latency_seconds DOUBLE  NOT NULL,
+        created_at      TIMESTAMPTZ NOT NULL
+    )
+    """,
+    # One row per check run. validate.py replaces a method's rows on every run.
+    """
+    CREATE TABLE IF NOT EXISTS validation_results (
+        scope           VARCHAR NOT NULL,
+        source_sha256   VARCHAR NOT NULL,
+        row_id          VARCHAR,
+        extract_method  VARCHAR NOT NULL,
+        check_name      VARCHAR NOT NULL,
+        passed          BOOLEAN NOT NULL,
+        detail          VARCHAR NOT NULL
+    )
+    """,
+]
+# Columns added after the first release of a table. CREATE IF NOT EXISTS leaves old files alone.
+MIGRATIONS = [
+    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS seq INTEGER DEFAULT 0",
+    "ALTER TABLE file_extracts ADD COLUMN IF NOT EXISTS pages_extracted INTEGER",
 ]
 
 ROW_COLUMNS = (
     "row_id, extract_method, agency_id, source_sha256, page, payment_date, check_number, "
-    "vendor_name, amount, description, wrap_lines"
+    "vendor_name, amount, description, wrap_lines, seq"
 )
 REJECT_COLUMNS = "agency_id, source_sha256, page, raw_line, reason, extract_method"
 
 
-def _row_params(r: ExtractedRow) -> list:
+def _row_params(r: ExtractedRow, seq: int) -> list:
     return [
         r.row_id, r.extract_method, r.agency_id, r.source_sha256, r.page,
         r.payment_date, r.check_number, r.vendor_name, r.amount, r.description,
-        r.wrap_lines,
+        r.wrap_lines, seq,
     ]  # fmt: skip
 
 
@@ -68,7 +111,7 @@ def _reject_params(r: RejectedRow) -> list:
 class Staging:
     def __init__(self, con: duckdb.DuckDBPyConnection):
         self.con = con
-        for statement in SCHEMA:
+        for statement in SCHEMA + MIGRATIONS:
             con.execute(statement)
 
     def replace_file(
@@ -81,8 +124,16 @@ class Staging:
         pages: int,
         scanned_pages: int,
         printed_total: Decimal | None,
+        pages_extracted: int | None = None,
     ) -> None:
-        """Swap in this file's output for one method. Running it twice gives the same tables."""
+        """Swap in this file's output for one method. Running it twice gives the same tables.
+
+        pages_extracted is how many pages the method really read. validate.py only compares the
+        row sum with the printed total when that is every page. Text extraction skips scanned
+        pages, so its default is pages minus scanned_pages.
+        """
+        if pages_extracted is None:
+            pages_extracted = pages - scanned_pages
         c = self.con
         c.execute("BEGIN")
         try:
@@ -102,8 +153,8 @@ class Staging:
             if rows:  # executemany refuses an empty list
                 c.executemany(
                     f"INSERT OR REPLACE INTO rows_extracted ({ROW_COLUMNS}) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    [_row_params(r) for r in rows],
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [_row_params(r, i) for i, r in enumerate(rows)],
                 )
             if rejects:
                 c.executemany(
@@ -111,10 +162,29 @@ class Staging:
                     [_reject_params(r) for r in rejects],
                 )
             c.execute(
-                "INSERT INTO file_extracts VALUES (?,?,?,?,?)",
-                [sha256, method, pages, scanned_pages, printed_total],
+                "INSERT INTO file_extracts VALUES (?,?,?,?,?,?)",
+                [sha256, method, pages, scanned_pages, printed_total, pages_extracted],
             )
             c.execute("COMMIT")
         except Exception:
             c.execute("ROLLBACK")
             raise
+
+    def replace_ocr_pages(self, sha256: str, pages: list[tuple[int, int, float]]) -> None:
+        """pages: (page, dpi, seconds)."""
+        self.con.execute("DELETE FROM ocr_pages WHERE source_sha256 = ?", [sha256])
+        if pages:
+            self.con.executemany(
+                "INSERT INTO ocr_pages VALUES (?,?,?,?)", [[sha256, *p] for p in pages]
+            )
+
+    def add_llm_calls(self, sha256: str, calls: list) -> None:
+        if calls:
+            self.con.executemany(
+                "INSERT INTO llm_calls VALUES (?,?,?,?,?,?,?,?,?)",
+                [
+                    [sha256, c.page, "llm", c.input_kind, c.model, c.input_tokens,
+                     c.output_tokens, c.latency_seconds, c.created_at]
+                    for c in calls
+                ],
+            )  # fmt: skip
