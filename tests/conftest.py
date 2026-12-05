@@ -35,8 +35,7 @@ class MockSite:
         return [p for p, _ in self.hits]
 
 
-@pytest.fixture
-def site():
+def start_site():
     site = MockSite()
 
     class Handler(BaseHTTPRequestHandler):
@@ -65,6 +64,20 @@ def site():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     site.base = f"http://127.0.0.1:{server.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    return site, server
+
+
+@pytest.fixture
+def site():
+    site, server = start_site()
+    yield site
+    server.shutdown()
+
+
+@pytest.fixture
+def site2():
+    """A second host (different port) for cross-host tests."""
+    site, server = start_site()
     yield site
     server.shutdown()
 
@@ -86,10 +99,10 @@ def make_crawler(manifest, tmp_path):
     return make
 
 
-def index_source(site, path="/index.html"):
+def index_source(site, path="/index.html", file_hosts=""):
     return Source(
         agency_id="a1", agency_name="Agency One", state="XX", url=site.base + path,
-        expected_format="html_index", verified="no",
+        expected_format="html_index", verified="no", file_hosts=file_hosts,
     )  # fmt: skip
 
 

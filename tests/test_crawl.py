@@ -1,4 +1,4 @@
-from conftest import PDF, UA, index_page, index_source
+from conftest import PDF, UA, Reply, index_page, index_source
 
 from crp.crawl import file_links, sniff
 
@@ -45,8 +45,6 @@ def test_robots_disallow_is_respected(site, make_crawler, manifest):
 
 
 def test_503_then_200_is_retried(site, make_crawler):
-    from conftest import Reply
-
     site.set("/index.html", index_page("/a.pdf"))
     site.routes["/a.pdf"] = [Reply(503, b"busy"), Reply(200, PDF)]
 
@@ -113,9 +111,79 @@ def test_file_links_same_host_and_data_files_only():
       <a href="/about">page</a> <a href="https://other.example/c.pdf">offsite</a>
       <a href="mailto:x@y.z">mail</a> <a href="/d.csv">d</a>
     """
-    links = file_links(html, "http://site.test/reports/index.html")
+    links, offhost = file_links(html, "http://site.test/reports/index.html")
+    assert offhost == ["https://other.example/c.pdf"]
     assert links == [
         "http://site.test/a.pdf",
         "http://site.test/reports/b.XLSX",
         "http://site.test/d.csv",
     ]
+
+
+def test_robots_behind_a_redirect_is_followed(site, make_crawler):
+    site.routes["/robots.txt"] = Reply(301, headers={"Location": "/real-robots.txt"})
+    site.set("/real-robots.txt", b"User-agent: *\nDisallow: /private/\n")
+    site.set("/index.html", index_page("/private/a.pdf"))
+    site.set("/private/a.pdf", PDF)
+
+    summary = make_crawler().run([index_source(site)])
+
+    assert (summary.skipped, summary.fetched) == (1, 0)
+    assert "/private/a.pdf" not in site.hit_paths()
+
+
+def test_robots_redirect_loop_means_disallowed(site, make_crawler):
+    site.routes["/robots.txt"] = Reply(301, headers={"Location": "/robots.txt"})
+    site.set("/index.html", index_page("/a.pdf"))
+    site.set("/a.pdf", PDF)
+
+    summary = make_crawler().run([index_source(site)])
+
+    assert (summary.skipped, summary.fetched) == (1, 0)
+    assert "/a.pdf" not in site.hit_paths()
+    assert site.hit_paths().count("/robots.txt") == 6  # first request plus 5 redirects
+
+
+def test_offhost_file_link_is_counted_and_not_fetched(site, site2, make_crawler):
+    site.set("/index.html", index_page(f"{site2.base}/docs/a.pdf"))
+    site2.set("/docs/a.pdf", PDF)
+
+    summary = make_crawler().run([index_source(site)])
+
+    assert (summary.offhost_links, summary.fetched) == (1, 0)
+    assert site2.hits == []
+
+
+def test_file_hosts_allows_a_second_host_with_robots_and_delay(site, site2, make_crawler):
+    now = [0.0]
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        now[0] += s
+
+    site.set("/index.html", index_page(f"{site2.base}/docs/a.pdf", f"{site2.base}/docs/b.pdf"))
+    site2.set("/robots.txt", b"User-agent: *\nDisallow: /docs/b.pdf\n")
+    site2.set("/docs/a.pdf", PDF)
+    site2.set("/docs/b.pdf", PDF + b"b")
+    host2 = site2.base.removeprefix("http://")
+
+    crawler = make_crawler(delay=2.0, sleep=sleep, clock=lambda: now[0])
+    summary = crawler.run([index_source(site, file_hosts=host2)])
+
+    assert (summary.fetched, summary.skipped, summary.offhost_links) == (1, 1, 0)
+    assert "/docs/b.pdf" not in site2.hit_paths()  # host 2's robots.txt was read
+    # one 2 s gap on host 1 (robots, index) and one on host 2 (robots, a.pdf)
+    assert slept == [2.0, 2.0]
+
+
+def test_retry_after_is_honoured_and_capped(site, make_crawler):
+    slept = []
+    site.set("/index.html", index_page("/a.pdf", "/b.pdf"))
+    site.routes["/a.pdf"] = [Reply(429, headers={"Retry-After": "7"}), Reply(200, PDF)]
+    site.routes["/b.pdf"] = [Reply(503, headers={"Retry-After": "9999"}), Reply(200, PDF + b"b")]
+
+    summary = make_crawler(sleep=slept.append).run([index_source(site)])
+
+    assert summary.fetched == 2
+    assert slept == [7.0, 60.0]
