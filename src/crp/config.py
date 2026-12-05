@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
@@ -22,6 +23,10 @@ class Settings:
     contact_email: str
     data_dir: Path = Path("data")
     sources_csv: Path = Path("sources.csv")
+    llm_model: str = ""
+    # Dollars per million tokens, from the provider's pricing page. None until filled in .env.
+    llm_price_in_per_mtok: Decimal | None = None
+    llm_price_out_per_mtok: Decimal | None = None
 
     @property
     def db_path(self) -> Path:
@@ -36,10 +41,25 @@ class Settings:
         return f"check-register-pipeline (learning project; {self.contact_email})"
 
 
+def _price(name: str) -> Decimal | None:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return None
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        raise SystemExit(f"{name} must be a number, got {value!r}") from None
+
+
 def get_settings(require_email: bool = True) -> Settings:
     load_env()
     email = os.environ.get("CONTACT_EMAIL", "")
     if require_email and (not email or email == "you@example.com"):
         # A crawler with no way to contact its owner is rude, so refuse to start.
         raise SystemExit("Set CONTACT_EMAIL in .env (it goes into the User-Agent).")
-    return Settings(contact_email=email)
+    return Settings(
+        contact_email=email,
+        llm_model=os.environ.get("LLM_MODEL", ""),
+        llm_price_in_per_mtok=_price("LLM_PRICE_IN_PER_MTOK"),
+        llm_price_out_per_mtok=_price("LLM_PRICE_OUT_PER_MTOK"),
+    )

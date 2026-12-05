@@ -2,6 +2,7 @@
 handle, not any real agency's. A row is (date, check, vendor, amount). A plain string is drawn
 at the left margin (titles, headers, totals). An ImagePage is a page with no text layer."""
 
+import random
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,22 @@ HEADER = "Date Check Number Vendor Name Amount"
 @dataclass
 class ImagePage:
     lines: list[str]
+
+
+@dataclass
+class ScanPage:
+    """A full A4 page that is only a picture, like a scanner makes. The picture is 300 dpi.
+
+    Lines are drawn as plain text, the way OCR will be asked to read them. noise is the share of
+    pixels flipped to black or white, rotate is degrees (a crooked scan).
+    """
+
+    lines: list[str]
+    noise: float = 0.0
+    rotate: float = 0.0
+
+
+SCAN_DPI = 300
 
 
 def _draw_text_page(c, items):
@@ -42,11 +59,31 @@ def _draw_image_page(c, page, tmp_png):
     c.drawImage(str(tmp_png), 40, A4[1] - 300, width=500, height=222)
 
 
+def _draw_scan_page(c, page, tmp_png):
+    w, h = round(8.27 * SCAN_DPI), round(11.69 * SCAN_DPI)  # A4
+    img = Image.new("L", (w, h), 255)
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(size=44)  # about 10.5 pt at 300 dpi
+    for i, line in enumerate(page.lines):
+        draw.text((150, 150 + i * 70), line, fill=0, font=font)
+    if page.rotate:
+        img = img.rotate(page.rotate, fillcolor=255, resample=Image.BICUBIC)
+    if page.noise:
+        rng = random.Random(7)  # fixed seed: the same speckles on every run
+        draw = ImageDraw.Draw(img)
+        for _ in range(int(w * h * page.noise)):
+            draw.point((rng.randrange(w), rng.randrange(h)), fill=rng.choice((0, 255)))
+    img.save(tmp_png, dpi=(SCAN_DPI, SCAN_DPI))
+    c.drawImage(str(tmp_png), 0, 0, width=A4[0], height=A4[1])
+
+
 def write_pdf(path: Path, pages: list) -> Path:
     c = canvas.Canvas(str(path), pagesize=A4)
     for i, page in enumerate(pages):
         if isinstance(page, ImagePage):
             _draw_image_page(c, page, path.with_suffix(f".{i}.png"))
+        elif isinstance(page, ScanPage):
+            _draw_scan_page(c, page, path.with_suffix(f".{i}.png"))
         else:
             _draw_text_page(c, page)
         c.showPage()
@@ -129,3 +166,17 @@ BAD_LINES = [
 # (f) year-to-date register: the later file repeats every row of the earlier one
 YTD_V1 = [["COUNTY OF EXAMPLE YTD", HEADER, *CLEAN_ROWS[:3]]]
 YTD_V2 = [["COUNTY OF EXAMPLE YTD", HEADER, *CLEAN_ROWS[:3], *CLEAN_ROWS[3:]]]
+
+# (g) a fully scanned register with a printed total. The rows add up to the total.
+SCAN_LINES = [
+    "COUNTY OF EXAMPLE CHECK REGISTER",
+    "Date Check Number Vendor Name Amount",
+    "06/03/2024 60001 ALPHA PLUMBING $500.00",
+    "06/04/2024 60002 BETA ELECTRIC $1,200.00",
+    "06/05/2024 60003 GAMMA PAVING $2,000.00",
+    "06/06/2024 60004 DELTA SUPPLY COMPANY $75.50",
+    "06/07/2024 60005 SMITH & SONS CONSTRUCTION LLC $12,345.67",
+    "Grand Total $16,121.17",
+]
+SCAN_TOTAL = "16121.17"
+SCAN_CLEAN = [ScanPage(SCAN_LINES)]

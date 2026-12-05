@@ -31,7 +31,7 @@ class ExtractedRow(BaseModel):
     amount: Decimal  # negative for voids
     description: str | None = None
     wrap_lines: int = Field(default=0, ge=0)  # lines joined onto vendor_name, for audits
-    extract_method: Literal["text"]  # PR 3 adds "ocr" and "llm"
+    extract_method: Literal["text", "ocr", "llm"]
     row_id: str = ""
 
     @field_validator("amount", mode="before")
@@ -58,4 +58,4 @@ class RejectedRow(BaseModel):
     page: int = Field(ge=1)
     raw_line: str
     reason: str
-    extract_method: Literal["text"]
+    extract_method: Literal["text", "ocr", "llm"]
