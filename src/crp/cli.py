@@ -15,7 +15,7 @@ from crp.extract.ocr import DEFAULT_DPI
 from crp.extract.runner import run_llm, run_ocr, run_text
 from crp.finalize import finalize as finalize_rows
 from crp.manifest import Manifest
-from crp.match import match_vendors
+from crp.match import BIG_BLOCK, match_vendors
 from crp.staging import Staging
 from crp.validate import Rules, summarize, validate_all
 
@@ -215,6 +215,16 @@ def match(
     typer.echo(
         f"rows: {s['rows']}, names before merge: {s['names']}, vendors after merge: {s['vendors']}"
     )
+    typer.echo(
+        f"blocks: {s['blocks']}, largest: {s['largest_key']!r} with {s['largest_size']} names, "
+        f"pairs scored: {s['pairs_scored']}"
+    )
+    if s["largest_size"] > BIG_BLOCK:
+        typer.echo(
+            f"WARNING largest block has more than {BIG_BLOCK} names, matching will be slow "
+            "and the key is too coarse for this data",
+            err=True,
+        )
     typer.echo(f"review pairs (not merged): {s['review_pairs']}, see table vendor_review_pairs")
 
 

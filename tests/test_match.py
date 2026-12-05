@@ -1,6 +1,13 @@
 from rapidfuzz import fuzz
 
-from crp.match import UnionFind, block_key, cluster_names, make_vendor_id, match_vendors
+from crp.match import (
+    UnionFind,
+    block_key,
+    block_stats,
+    cluster_names,
+    make_vendor_id,
+    match_vendors,
+)
 from crp.staging import Staging
 from crp.standardize import normalize_vendor
 
@@ -180,3 +187,22 @@ def test_raw_name_is_never_changed(manifest):
     match_vendors(manifest.con)
     raws = {r for r, _ in vendor_ids(manifest)}
     assert "ACME PAVING LLC" in raws
+
+
+def test_block_stats():
+    names = ["ACME PAVING", "PAVING ACME", "ACME PAVERS", "ZETA SUPPLY", "BOLT CO"]
+    # ACME block: 3 names (3 pairs). ZETA and BOLT blocks have one name each.
+    assert block_stats(names) == {
+        "blocks": 3, "largest_key": "ACME", "largest_size": 3, "pairs_scored": 3,
+    }  # fmt: skip
+    assert block_stats([])["blocks"] == 0
+
+
+def test_match_returns_block_numbers_per_scope(manifest):
+    final(manifest, [("a1", "ACME PAVING"), ("a1", "ACME PAVERS"), ("a2", "ACME PAVING")])
+    s = match_vendors(manifest.con)  # agency scope: a1 has 1 block of 2, a2 has 1 block of 1
+    assert (s["blocks"], s["largest_size"], s["pairs_scored"]) == (2, 2, 1)
+    s = match_vendors(manifest.con, scope="global")  # all in one block of 2 distinct names
+    assert (s["blocks"], s["largest_key"], s["largest_size"], s["pairs_scored"]) == (
+        1, "ACME", 2, 1,
+    )  # fmt: skip

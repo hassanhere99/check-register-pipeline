@@ -13,6 +13,7 @@ from rapidfuzz import fuzz
 
 from crp.staging import Staging
 
+BIG_BLOCK = 500  # `crp match` warns above this many names in one block
 GLOBAL = "global"  # scope key used when agencies are not kept apart
 
 
@@ -41,6 +42,25 @@ class UnionFind:
         self.parent[self.find(a)] = self.find(b)
 
 
+def make_blocks(names) -> dict[str, list[str]]:
+    blocks = defaultdict(list)
+    for name in sorted(names):
+        blocks[block_key(name)].append(name)
+    return blocks
+
+
+def block_stats(names) -> dict:
+    """Blocks, the largest one, and how many pairs the scorer will see (n*(n-1)/2 per block)."""
+    blocks = make_blocks(names)
+    key, members = max(blocks.items(), key=lambda kv: (len(kv[1]), kv[0]), default=("", []))
+    return {
+        "blocks": len(blocks),
+        "largest_key": key,
+        "largest_size": len(members),
+        "pairs_scored": sum(len(b) * (len(b) - 1) // 2 for b in blocks.values()),
+    }
+
+
 def cluster_names(
     names: dict[str, int], merge_at: float, review_at: float
 ) -> tuple[list[list[str]], list[tuple[str, str, float]]]:
@@ -51,9 +71,7 @@ def cluster_names(
     and are not merged. A review pair whose two names ended up merged anyway through a third
     name is dropped, there is nothing left to decide.
     """
-    blocks = defaultdict(list)
-    for name in sorted(names):
-        blocks[block_key(name)].append(name)
+    blocks = make_blocks(names)
 
     uf = UnionFind()
     scored = []
@@ -100,9 +118,15 @@ def match_vendors(
 
     vendors, aliases, review, mapping = [], [], [], []
     names_before = 0
+    stats = {"blocks": 0, "largest_key": "", "largest_size": 0, "pairs_scored": 0}
     for key in sorted(by_scope):
         names = by_scope[key]
         names_before += len(names)
+        st = block_stats(names)
+        stats["blocks"] += st["blocks"]
+        stats["pairs_scored"] += st["pairs_scored"]
+        if st["largest_size"] > stats["largest_size"]:
+            stats["largest_key"], stats["largest_size"] = st["largest_key"], st["largest_size"]
         agency_id = key if scope == "agency" else None
         clusters, pairs = cluster_names(names, merge_at, review_at)
         for cluster in clusters:
@@ -145,4 +169,5 @@ def match_vendors(
         "vendors": len(vendors),
         "review_pairs": len(review),
         "rows": sum(v[4] for v in vendors),
+        **stats,
     }
