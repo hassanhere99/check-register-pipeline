@@ -276,3 +276,70 @@ def test_cli_validate(tmp_path, monkeypatch):
     assert "method=text rows=1" in out.output and "<- 1 flagged" in out.output
     assert CliRunner().invoke(app, ["validate", "--method", "magic"]).exit_code == 2
     assert CliRunner().invoke(app, ["validate", "--min-date", "not-a-date"]).exit_code == 2
+
+
+# ---- year-to-date files: each file is checked against its own rows ----------------------------
+
+
+def ytd_page(rows, total):
+    return [["COUNTY OF EXAMPLE YTD", fx.HEADER, *rows, f"Grand Total  {total}"]]
+
+
+YTD1 = ytd_page(fx.CLEAN_ROWS[:3], "$126,323.66")
+YTD2 = ytd_page(fx.CLEAN_ROWS, "$130,683.66")
+
+
+def ytd_sum_results(manifest):
+    return {
+        sha: passed
+        for sha, passed in manifest.con.execute(
+            "SELECT source_sha256, passed FROM validation_results "
+            "WHERE check_name = 'sum_vs_printed_total'"
+        ).fetchall()
+    }
+
+
+def test_ytd_files_each_match_their_own_total(manifest, tmp_path):
+    from crp.extract.runner import run_text
+
+    v1 = add_file(manifest, tmp_path, "v1.pdf", YTD1, url="http://x/1.pdf")
+    v2 = add_file(manifest, tmp_path, "v2.pdf", YTD2, url="http://x/2.pdf")
+    run_text(manifest)
+    # rows_extracted keeps the 3 shared payments once, pointing at the newer file...
+    assert manifest.con.execute(
+        "SELECT count(*) FROM rows_extracted WHERE source_sha256 = ?", [v1]
+    ).fetchone() == (0,)
+    validate_all(manifest.con)
+    # ...but the older file is still checked against the rows it contained.
+    assert ytd_sum_results(manifest) == {v1: True, v2: True}
+
+
+def test_ytd_missing_row_in_the_newer_file_fails_only_the_newer_file(manifest, tmp_path):
+    from crp.extract.runner import run_text
+
+    v1 = add_file(manifest, tmp_path, "v1.pdf", YTD1, url="http://x/1.pdf")
+    short = ytd_page([*fx.CLEAN_ROWS[:3], fx.CLEAN_ROWS[3]], "$130,683.66")  # 50.00 row gone
+    v2 = add_file(manifest, tmp_path, "v2.pdf", short, url="http://x/2.pdf")
+    run_text(manifest)
+    validate_all(manifest.con)
+    assert ytd_sum_results(manifest) == {v1: True, v2: False}
+    detail = manifest.con.execute(
+        "SELECT detail FROM validation_results WHERE source_sha256 = ? "
+        "AND check_name = 'sum_vs_printed_total'",
+        [v2],
+    ).fetchone()[0]
+    assert "diff=-50.00" in detail
+
+
+def test_check_order_uses_the_files_own_row_order(manifest):
+    stage(manifest, numbered([101, 102, 103, 104, 105, 106]), sha="old")
+    # The newer file re-lists the first three rows, then goes out of order.
+    stage(manifest, numbered([101, 102, 103, 99, 98, 97, 96]), sha="new")
+    validate_all(manifest.con)
+    detail = dict(
+        manifest.con.execute(
+            "SELECT source_sha256, detail FROM validation_results WHERE check_name = 'check_order'"
+        ).fetchall()
+    )
+    assert detail["old"].startswith("0 of 5")
+    assert detail["new"].startswith("4 of 6")

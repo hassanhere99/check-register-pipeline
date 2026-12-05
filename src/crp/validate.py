@@ -129,20 +129,30 @@ def validate_all(
 def _validate_method(con, method: str, rules: Rules, today: date) -> list[Result]:
     cols = ["source_sha256", "row_id", "payment_date", "check_number", "vendor_name", "amount",
             "description"]  # fmt: skip
-    fetched = con.execute(
+    # Row checks run once per payment, on the deduplicated set.
+    stored = con.execute(
         f"SELECT {', '.join(cols)} FROM rows_extracted WHERE extract_method = ? "
         "ORDER BY source_sha256, seq",
         [method],
     ).fetchall()
-    by_file: dict[str, list[dict]] = {}
-    for values in fetched:
-        by_file.setdefault(values[0], []).append(dict(zip(cols, values, strict=True)))
-
     results: list[Result] = []
-    for sha, rows in by_file.items():
-        for r in rows:
-            for check, passed, detail in check_row(r, rules, today):
-                results.append(("row", sha, r["row_id"], check, passed, detail))
+    for values in stored:
+        r = dict(zip(cols, values, strict=True))
+        for check, passed, detail in check_row(r, rules, today):
+            results.append(("row", r["source_sha256"], r["row_id"], check, passed, detail))
+
+    # File checks use file_rows: the rows this file contained, even those a later file now owns
+    # in rows_extracted (year-to-date registers repeat old rows).
+    by_file: dict[str, list[dict]] = {}
+    for sha, check_number, payment_date, amount in con.execute(
+        "SELECT f.source_sha256, r.check_number, r.payment_date, r.amount FROM file_rows f "
+        "JOIN rows_extracted r ON r.row_id = f.row_id AND r.extract_method = f.extract_method "
+        "WHERE f.extract_method = ? ORDER BY f.source_sha256, f.seq",
+        [method],
+    ).fetchall():
+        by_file.setdefault(sha, []).append(
+            {"check_number": check_number, "payment_date": payment_date, "amount": amount}
+        )
 
     files = con.execute(
         "SELECT source_sha256, printed_total, pages, "

@@ -49,3 +49,17 @@ def test_old_database_without_the_new_columns_is_migrated():
     Staging(con)
     cols = {r[0] for r in con.execute("DESCRIBE file_extracts").fetchall()}
     assert "pages_extracted" in cols
+
+
+def test_file_rows_records_every_file_a_row_appeared_in_and_is_idempotent():
+    con = duckdb.connect(":memory:")
+    staging = Staging(con)
+    for sha in ("old", "new", "new"):  # "new" twice: a re-run must not duplicate
+        staging.replace_file(
+            sha, "text", [row("10001"), row("10002")], [], pages=1, scanned_pages=0,
+            printed_total=None,
+        )  # fmt: skip
+    assert con.execute("SELECT count(*) FROM rows_extracted").fetchone() == (2,)
+    assert con.execute(
+        "SELECT source_sha256, count(*) FROM file_rows GROUP BY 1 ORDER BY 1"
+    ).fetchall() == [("new", 2), ("old", 2)]

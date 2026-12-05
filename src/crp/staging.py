@@ -46,6 +46,18 @@ SCHEMA = [
         PRIMARY KEY (source_sha256, extract_method)
     )
     """,
+    # Every file a row appeared in, so a file's own rows are known even when a later file
+    # (year-to-date registers repeat old rows) took the row over in rows_extracted.
+    """
+    CREATE TABLE IF NOT EXISTS file_rows (
+        source_sha256   VARCHAR NOT NULL,
+        row_id          VARCHAR NOT NULL,
+        extract_method  VARCHAR NOT NULL,
+        page            INTEGER NOT NULL,
+        seq             INTEGER NOT NULL,
+        PRIMARY KEY (source_sha256, row_id, extract_method)
+    )
+    """,
     # OCR only: how each page was rendered and how long tesseract took.
     """
     CREATE TABLE IF NOT EXISTS ocr_pages (
@@ -142,6 +154,10 @@ class Staging:
                 [sha256, method],
             )
             c.execute(
+                "DELETE FROM file_rows WHERE source_sha256 = ? AND extract_method = ?",
+                [sha256, method],
+            )
+            c.execute(
                 "DELETE FROM rows_rejected WHERE source_sha256 = ? AND extract_method = ?",
                 [sha256, method],
             )
@@ -155,6 +171,10 @@ class Staging:
                     f"INSERT OR REPLACE INTO rows_extracted ({ROW_COLUMNS}) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     [_row_params(r, i) for i, r in enumerate(rows)],
+                )
+                c.executemany(
+                    "INSERT INTO file_rows VALUES (?,?,?,?,?)",
+                    [[sha256, r.row_id, method, r.page, i] for i, r in enumerate(rows)],
                 )
             if rejects:
                 c.executemany(
