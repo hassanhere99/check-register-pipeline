@@ -134,6 +134,10 @@ def eval_(
             manifest.con, gold_rows, methods,
             settings.llm_price_in_per_mtok, settings.llm_price_out_per_mtok,
         )  # fmt: skip
+        spend = ev.llm_total_spend(
+            manifest.con, {(g.sha, g.page) for g in gold_rows},
+            settings.llm_price_in_per_mtok, settings.llm_price_out_per_mtok,
+        )  # fmt: skip
     finally:
         manifest.close()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -142,6 +146,13 @@ def eval_(
     ev.write_csv(out / f"mismatches_{stamp}.csv", ev.MISMATCH_COLUMNS, mismatches)
     typer.echo(ev.format_table(table))
     typer.echo("")
+    zeros = sum(int(r.get("check_number_leading_zero_only") or 0) for r in table)
+    if zeros:
+        typer.echo(
+            f"check_number_leading_zero_only: {zeros} check numbers differ from gold only by "
+            "leading zeros. Counted as wrong, but check the gold file (spreadsheets drop zeros)."
+        )
+    typer.echo(f"LLM spend on gold pages, re-runs included: {spend}")
     typer.echo(
         "Tiered estimate (text first, LLM only for pages that fail validation). "
         "ESTIMATE from the gold pages only, a small sample."

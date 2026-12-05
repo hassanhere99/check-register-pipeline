@@ -17,6 +17,13 @@ only. Add rows yourself from the PDFs in `data/raw/`. Never add rows you did not
 | amount | with 2 decimals, no `$`, no thousands comma, minus sign for voids |
 | notes | free text, for example `scan`, `wrapped vendor`, `void` |
 
+## Before typing
+
+Spreadsheets drop leading zeros (`00123` becomes `123`). Format the `check_number` column as Text
+before you type or paste anything into it, and do the same for `source_sha256` (a hash such as
+`1e5...` can be read as a number). `crp eval` counts a check number that differs only by leading
+zeros as wrong, and reports it separately as `check_number_leading_zero_only`.
+
 ## How to label
 
 1. Pick a page and label every payment line on it. A page is either fully labelled or not at all,

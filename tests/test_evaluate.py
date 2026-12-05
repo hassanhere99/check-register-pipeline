@@ -241,6 +241,31 @@ def test_ocr_cost_is_seconds_per_page_and_text_is_about_zero(manifest):
     assert ev.cost_per_page(manifest.con, "text", {(SHA, 1)}, None, None)[0] == "~0"
 
 
+def test_rerun_counts_once_for_cost_per_page_but_both_in_total_spend(manifest):
+    Staging(manifest.con)
+    old, new = datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 2, 1, tzinfo=UTC)
+    for when, tokens in ((old, 3_000_000), (new, 1_000_000)):  # the --force re-run is the newer
+        manifest.con.execute(
+            "INSERT INTO llm_calls VALUES (?,?,?,?,?,?,?,?,?)",
+            [SHA, 1, "llm", "text", "m", tokens, 0, 1.0, when],
+        )
+    pages = {(SHA, 1)}
+    assert ev.cost_per_page(manifest.con, "llm", pages, D("2"), D("0"))[0] == "2.00000"
+    assert ev.llm_total_spend(manifest.con, pages, D("2"), D("0")) == "8.00000 USD over 2 calls"
+    assert ev.llm_total_spend(manifest.con, pages, None, None) == "price not set"
+
+
+def test_leading_zero_only_check_number_is_wrong_but_tallied(manifest):
+    stage(manifest.con, [mk("00123", "10.00", "ACME"), mk("0456", "20.00", "BOLT", page=1)])
+    gold = [gold_row("123", "10.00", "ACME"), gold_row("999", "20.00", "BOLT")]
+    r = score(manifest, gold)
+    assert r.matched == 2
+    assert r.accuracy("check_number") == 0  # both wrong for exact accuracy
+    assert r.leading_zero_only == 1  # only the first differs by zeros alone
+    labels = sorted(m["field"] for m in r.mismatches)
+    assert labels == ["check_number", "check_number_leading_zero_only"]
+
+
 # ---- tiered estimate --------------------------------------------------------------------------
 
 

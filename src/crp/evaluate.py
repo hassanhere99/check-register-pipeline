@@ -117,6 +117,11 @@ def match_page(gold: list[Row], found: list[Row]) -> list[tuple[int, int, str]]:
     return pairs
 
 
+def _only_leading_zeros(g: Row, f: Row) -> bool:
+    a, b = g.check_number, f.check_number
+    return bool(a) and bool(b) and a != b and a.lstrip("0") == b.lstrip("0")
+
+
 def field_equal(name: str, g: Row, f: Row) -> bool:
     if name == "vendor_name":
         return norm_vendor(g.vendor_name) == norm_vendor(f.vendor_name)
@@ -174,6 +179,7 @@ class MethodResult:
     found_rows: int = 0
     matched: int = 0
     fallback_matched: int = 0
+    leading_zero_only: int = 0  # check numbers that differ only by leading zeros
     correct: dict[str, int] = field(default_factory=lambda: dict.fromkeys(FIELDS, 0))
     mismatches: list[dict] = field(default_factory=list)
 
@@ -224,8 +230,14 @@ def score_method(con: duckdb.DuckDBPyConnection, method: str, gold: list[Row]) -
             for name in FIELDS:
                 if field_equal(name, gs[gi], fs[fi]):
                     res.correct[name] += 1
-                else:
-                    res.mismatches.append(_mismatch(method, "wrong_field", name, gs[gi], fs[fi]))
+                    continue
+                label = name
+                if name == "check_number" and _only_leading_zeros(gs[gi], fs[fi]):
+                    # Still wrong for accuracy, but likely a spreadsheet dropping zeros in the
+                    # gold file, so it is tallied and labelled apart from real misreads.
+                    res.leading_zero_only += 1
+                    label = "check_number_leading_zero_only"
+                res.mismatches.append(_mismatch(method, "wrong_field", label, gs[gi], fs[fi]))
         left_f = [fi for fi in range(len(fs)) if fi not in {p[1] for p in pairs}]
         for gi in sorted(set(range(len(gs))) - {p[0] for p in pairs}):
             # The closest unmatched extracted row by vendor, to help the owner see what went wrong.
@@ -269,15 +281,40 @@ def cost_per_page(
         return f"{secs / len(pages):.2f}", "seconds per page"
     if price_in is None or price_out is None:
         return PRICE_NOT_SET, "USD per page"
-    tok_in = tok_out = 0
-    for sha, page, i, o in con.execute(
-        "SELECT source_sha256, page, input_tokens, output_tokens FROM llm_calls"
-    ).fetchall():
-        if (sha, page) in pages:
-            tok_in += i
-            tok_out += o
+    # Latest call per page only: a --force re-run must not double the cost of one page.
+    rows = con.execute(
+        "SELECT source_sha256, page, input_tokens, output_tokens FROM llm_calls "
+        "QUALIFY row_number() OVER (PARTITION BY source_sha256, page, extract_method "
+        "ORDER BY created_at DESC) = 1"
+    ).fetchall()
+    tok_in = sum(i for sha, page, i, _ in rows if (sha, page) in pages)
+    tok_out = sum(o for sha, page, _, o in rows if (sha, page) in pages)
     dollars = (Decimal(tok_in) * price_in + Decimal(tok_out) * price_out) / Decimal(1_000_000)
     return f"{dollars / len(pages):.5f}", "USD per page"
+
+
+def llm_total_spend(
+    con: duckdb.DuckDBPyConnection,
+    gold_pages: set[Page],
+    price_in: Decimal | None,
+    price_out: Decimal | None,
+) -> str:
+    """Every llm_calls row on the gold pages, re-runs included: what was actually spent."""
+    pages = processed_pages(con, "llm", gold_pages)
+    calls = [
+        (i, o, sha, page)
+        for sha, page, i, o in con.execute(
+            "SELECT source_sha256, page, input_tokens, output_tokens FROM llm_calls"
+        ).fetchall()
+        if (sha, page) in pages
+    ]
+    if not calls:
+        return "n/a"
+    if price_in is None or price_out is None:
+        return PRICE_NOT_SET
+    tok_in, tok_out = sum(c[0] for c in calls), sum(c[1] for c in calls)
+    dollars = (Decimal(tok_in) * price_in + Decimal(tok_out) * price_out) / Decimal(1_000_000)
+    return f"{dollars:.5f} USD over {len(calls)} calls"
 
 
 # ---- tiered estimate ----------------------------------------------------------------------------
@@ -344,8 +381,8 @@ def tiered_estimate(
 
 TABLE_COLUMNS = (
     "method", "gold_pages", "pages", "gold_rows", "found_rows", "matched", "recall", "precision",
-    "acc_payment_date", "acc_check_number", "acc_amount", "acc_vendor_name", "cost_per_page",
-    "cost_unit",
+    "acc_payment_date", "acc_check_number", "acc_amount", "acc_vendor_name",
+    "check_number_leading_zero_only", "cost_per_page", "cost_unit",
 )  # fmt: skip
 MISMATCH_COLUMNS = (
     "method", "kind", "field", "source_sha256", "page",
@@ -363,6 +400,7 @@ def table_row(res: MethodResult, cost: tuple[str, str]) -> dict:
         "gold_rows": res.gold_rows, "found_rows": res.found_rows, "matched": res.matched,
         "recall": _pct(res.recall()), "precision": _pct(res.precision()),
         **{f"acc_{n}": _pct(res.accuracy(n)) for n in FIELDS},
+        "check_number_leading_zero_only": res.leading_zero_only,
         "cost_per_page": cost[0], "cost_unit": cost[1],
     }  # fmt: skip
 
