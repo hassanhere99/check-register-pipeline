@@ -12,6 +12,7 @@ dependencies = [
     "pdfplumber>=0.11.11",
     "pydantic>=2.7",
     "pytesseract>=0.3.13",
+    "rapidfuzz>=3.14.7",
     "tenacity>=9.0",
     "typer>=0.12",
 ]
