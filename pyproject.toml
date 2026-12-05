@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.17.0",
     "duckdb>=1.1",
+    "google-cloud-bigquery>=3.47.1",
     "httpx>=0.27",
     "pdf2image>=1.17.1",
     "pdfplumber>=0.11.11",
