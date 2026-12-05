@@ -23,6 +23,10 @@ class Settings:
     contact_email: str
     data_dir: Path = Path("data")
     sources_csv: Path = Path("sources.csv")
+    agencies_csv: Path = Path("agencies.csv")
+    # Vendor name similarity, 0-100. Merge at or above merge_at, human review from review_at.
+    merge_at: float = 92
+    review_at: float = 80
     llm_model: str = ""
     # Dollars per million tokens, from the provider's pricing page. None until filled in .env.
     llm_price_in_per_mtok: Decimal | None = None
@@ -51,6 +55,16 @@ def _price(name: str) -> Decimal | None:
         raise SystemExit(f"{name} must be a number, got {value!r}") from None
 
 
+def _score(name: str, default: float) -> float:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number, got {value!r}") from None
+
+
 def get_settings(require_email: bool = True) -> Settings:
     load_env()
     email = os.environ.get("CONTACT_EMAIL", "")
@@ -59,6 +73,8 @@ def get_settings(require_email: bool = True) -> Settings:
         raise SystemExit("Set CONTACT_EMAIL in .env (it goes into the User-Agent).")
     return Settings(
         contact_email=email,
+        merge_at=_score("MERGE_AT", 92),
+        review_at=_score("REVIEW_AT", 80),
         llm_model=os.environ.get("LLM_MODEL", ""),
         llm_price_in_per_mtok=_price("LLM_PRICE_IN_PER_MTOK"),
         llm_price_out_per_mtok=_price("LLM_PRICE_OUT_PER_MTOK"),
