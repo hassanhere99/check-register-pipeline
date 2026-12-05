@@ -32,3 +32,18 @@ uv run crp extract --method text --force          # redo files that already have
 
 Rows go to `rows_extracted` and unparsed lines to `rows_rejected` in `data/state.duckdb`.
 Pages with no text layer are skipped and counted, and the file is marked `partial`.
+
+## Stage 3: OCR, LLM, validate
+
+```
+uv run crp extract --method ocr                   # scanned pages only
+uv run crp extract --method ocr --all-pages --dpi 300
+uv run crp extract --method llm                   # needs ANTHROPIC_API_KEY and LLM_MODEL in .env
+uv run crp extract --method ocr --agency potter_tx --force
+uv run crp validate                               # every method
+uv run crp validate --method llm --min-date 2015-01-01 --tolerance 0.00
+```
+
+Each method writes to `rows_extracted` with its own `extract_method`. Calls to the model go to
+`llm_calls`, per-page OCR settings to `ocr_pages`, and check results to `validation_results`.
+Prices for cost figures are optional (`LLM_PRICE_IN_PER_MTOK`, `LLM_PRICE_OUT_PER_MTOK` in `.env`).

@@ -28,7 +28,7 @@ from crp.models import ExtractedRow, RejectedRow
 METHOD = "llm"
 MAX_ATTEMPTS = 3
 MAX_TOKENS = 4096
-IMAGE_DPI = 150  # A4 at 150 dpi is ~1750 px on the long side, near what the API shrinks to anyway
+IMAGE_DPI = 150  # A4 at 150 dpi is ~1750 px on the long side, see decision 26
 TOOL_NAME = "record_rows"
 
 SYSTEM = (

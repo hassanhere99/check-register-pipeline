@@ -262,3 +262,80 @@ Options considered:
 Chosen: the argument. Crawl behaves as before, and the email is only needed where it goes into a User-Agent.
 
 Status: PROPOSED, owner to confirm
+
+### 24. OCR output goes through the same line parser as the text method
+
+Options considered:
+- A separate OCR parser tuned to tesseract's quirks (stray characters, swapped letters and digits): can fix more OCR errors, but two sets of rules drift apart, and PR 4 could not tell whether a method difference came from the text or from the rules.
+- Use tesseract's word boxes and rebuild columns from coordinates: closest to what a human sees, but a lot more code, and the text method does not use coordinates either.
+- Treat OCR as a text source: `pytesseract.image_to_string`, then `parse_page_text` with `extract_method="ocr"`.
+
+Chosen: the third. The parser takes the method name as an argument, nothing else changes. A misread character (a "$" read as "S", a "5" as an "8") either breaks a rule and becomes a reject with the raw line, or passes as a wrong number and is caught only by the printed-total check in `validate.py`. That second case is the real risk, and it is why the total check exists. Tesseract runs with `--psm 6` (one block of text) because the default page layout mode can read columns one after another instead of line by line. Noise on a page can leave junk after the amount, which lands in `description`. The money, date and check number were still right in the synthetic tests, but a junk-filled description is expected on dirty scans.
+
+Status: PROPOSED, owner to confirm
+
+### 25. OCR resolution: 300 dpi by default, configurable
+
+Options considered:
+- 150 dpi: about a quarter of the pixels, faster and lighter on memory, but small print (registers are often 8 pt or less) loses detail.
+- 300 dpi: the usual OCR recommendation, one A4 page is about 26 MB as a raw RGB image, and the test page took under a second here.
+- 600 dpi: more detail for faint or tiny print, four times the memory and time of 300, and it rarely helps when the scan itself was made at 200 dpi.
+
+Chosen: 300, as `--dpi` on `crp extract --method ocr`. Pages are rendered one at a time so memory stays flat. The dpi and OCR seconds of every page go to `ocr_pages`, so PR 4 can compare settings on the gold set instead of guessing. On the synthetic test page the text still read cleanly at 100 dpi and fell apart at 70, but that page uses a clean font at a fixed size, so it says little about real scans.
+
+Status: PROPOSED, owner to confirm
+
+### 26. LLM input: the text layer when there is one, the page image when there is not
+
+Options considered:
+- Always send the page image: one code path, and the model sees layout and columns. Costs more input tokens per page, and the model has to read the numbers off pixels when exact text was available.
+- Always send the extracted text: cheapest, but a scanned page has none, and column layout can be lost in the text.
+- Text if the page has a text layer (same 20-character test as the text method), else a PNG of the page.
+
+Chosen: the third. Digits copied from a text layer are exact, and the model's job is to structure them. Scanned pages have to be images, and the image path is where an LLM can beat OCR, so it must exist. Images are rendered at 150 dpi (A4 is about 1750 px on the long side. Providers downscale large images, so more pixels may only cost upload time. Check the current vision docs for the limit before changing this). One call per page: a bad reply costs one page, and each call has its own token record in `llm_calls` (with `input_kind` text or image). A consequence for PR 4: LLM rows on text pages are only as independent of the text method as the text layer is.
+
+Status: PROPOSED, owner to confirm
+
+### 27. LLM output: forced tool call, then our own validation
+
+Options considered:
+- Ask for JSON in the prompt and parse the reply: works most of the time, and fails with prose around the JSON, trailing commas or missing keys.
+- Tool use with `tool_choice` forcing one tool whose `input_schema` is the row schema: the reply arrives as a parsed object with the right keys. The API may offer a stricter schema mode, but it was not used because this PR could not be tried against the real API. Check the current docs when the first real run is done.
+- The same, plus checks of our own on every row.
+
+Chosen: the third. The schema steers the model but is not trusted. Each row must have string fields, an ISO date, an amount that is a plain 2-decimal string (so no float ever exists), and it must build a valid `ExtractedRow`. A row that fails goes to `rows_rejected` with the raw JSON and the reason. On a page that has a text layer, a row is also rejected if its amount, check number or any vendor word is not in the page text: this stops an invented row, and word-by-word matching is used because a wrapped vendor has the amount printed between its two lines. It is a weak test (an amount like 500.00 is found inside 1500.00), and it cannot run on image pages. A reply with no tool call, or cut off at `max_tokens`, marks the page failed and the file `partial`, because losing rows silently is worse than a visible gap. Rate limits, dropped connections and 5xx are retried with exponential backoff, 3 attempts (tenacity). The SDK's own retries are turned off so the two do not multiply. Other errors (a bad key, a bad request) stop the file and mark it `failed`.
+
+Status: PROPOSED, owner to confirm
+
+### 28. Token prices come from .env, not from code
+
+Options considered:
+- A price table in code: cost is computed anywhere, but prices change and the table is wrong the day after it is written, with no sign that it is stale.
+- Fetch prices from the provider at run time: always current, but there is no stable endpoint to rely on and it adds a network call to every run.
+- `LLM_PRICE_IN_PER_MTOK` and `LLM_PRICE_OUT_PER_MTOK` in `.env`, both blank in `.env.example`, to be filled from the provider's pricing page.
+
+Chosen: the third. `Settings` exposes them as Decimal or None. This PR stores only tokens, model and latency per call, never a cost, so a price change cannot rewrite history. PR 4 multiplies tokens by the current price when it reports cost, and says so when a price is blank.
+
+Status: PROPOSED, owner to confirm
+
+### 29. Validation flags, it never deletes or changes rows
+
+Options considered:
+- Delete or null out rows that fail: the staging tables look clean, but the reason a row vanished is gone, and a too-strict rule silently loses real payments.
+- Fix what can be fixed (zero out a bad date, swap digits): more usable rows, and wrong rows that look right.
+- Leave `rows_extracted` alone and write every check result to `validation_results` (scope file or row, sha256, row_id, method, check, passed, detail).
+
+Chosen: the third. Passed checks are stored too (detail "ok"), so PR 4 can compute pass rates per method and per check, and the table is replaced per method on every run. Row checks: amount not zero unless the vendor or description says void, date between 2000-01-01 and today (both configurable), check number matches the id pattern when present, vendor not empty and not only digits. "Amount parses" has no check of its own: the amount is a Decimal before it reaches the table, so it cannot fail there. File checks: row sum against the printed total, share of check numbers out of order, and repeated payment keys. The brief asked for duplicate `row_id`s within a method, but `(row_id, extract_method)` is the table's primary key, so those cannot exist. The check instead looks at what the ids are built from: rows that share check number, date and amount in one file. Those are either a register that prints a row twice or two real identical payments (decision 18), and a person has to decide which. Which one it is cannot be told from the data, so the check flags and does not say.
+
+Status: PROPOSED, owner to confirm
+
+### 30. How the printed-total check works and how strict it is
+
+Options considered:
+- Exact match only: any difference is a flag. Amounts are exact cents, so a rounding allowance is not needed for correctness, but a register that rounds its total would always flag.
+- A percentage tolerance: forgives small misreads, which are the errors this check is there to find. A misread digit is a small percentage of a big total.
+- An absolute tolerance in dollars, default 0.00, set with `--tolerance`.
+
+Chosen: the third. The difference is written into `detail` (sum, printed total, difference, row count). The check runs only when the method read every page of the file (`pages_extracted` equals `pages`): a text run that skipped a scanned page, or an OCR run on only the scanned pages, would otherwise always "fail" for a reason that is not an error. Those files are counted in the summary as not compared. Known gap: staging keeps a payment once when two overlapping files contain it (decision 19), and `source_sha256` points at the file extracted last, so the older file of a year-to-date pair sums to less than its printed total. Its failure is real in the table but not an extraction fault. The out-of-order check works the same way, as a share and not a count: it needs at least 5 numeric check numbers, and flags when more than 20% of the steps go down. Registers sorted by vendor or fund will flag, which is true to the data, and the limit is a starting guess to tune on real files.
+
+Status: PROPOSED, owner to confirm

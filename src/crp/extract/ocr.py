@@ -46,7 +46,7 @@ def extract_pdf_ocr(
                 result.scanned_pages.append(page_no)
             if not (scanned or all_pages):
                 continue
-            # One page at a time: a 300 dpi A4 image is about 35 MB uncompressed.
+            # One page at a time: a 300 dpi A4 image is about 26 MB as RGB.
             image = convert_from_path(path, dpi=dpi, first_page=page_no, last_page=page_no)[0]
             started = time.perf_counter()
             text = pytesseract.image_to_string(image, config=TESSERACT_CONFIG)
