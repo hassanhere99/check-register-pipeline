@@ -1,0 +1,118 @@
+"""Staging tables in the same DuckDB file as the manifest."""
+
+from decimal import Decimal
+
+import duckdb
+
+from crp.models import ExtractedRow, RejectedRow
+
+SCHEMA = [
+    """
+    CREATE TABLE IF NOT EXISTS rows_extracted (
+        row_id          VARCHAR NOT NULL,
+        extract_method  VARCHAR NOT NULL,
+        agency_id       VARCHAR NOT NULL,
+        source_sha256   VARCHAR NOT NULL,
+        page            INTEGER NOT NULL,
+        payment_date    DATE    NOT NULL,
+        check_number    VARCHAR NOT NULL,
+        vendor_name     VARCHAR NOT NULL,
+        amount          DECIMAL(18, 2) NOT NULL,
+        description     VARCHAR,
+        PRIMARY KEY (row_id, extract_method)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rows_rejected (
+        agency_id       VARCHAR NOT NULL,
+        source_sha256   VARCHAR NOT NULL,
+        page            INTEGER NOT NULL,
+        raw_line        VARCHAR NOT NULL,
+        reason          VARCHAR NOT NULL,
+        extract_method  VARCHAR NOT NULL
+    )
+    """,
+    # One row per (file, method): what the extractor saw, and the total the register printed.
+    """
+    CREATE TABLE IF NOT EXISTS file_extracts (
+        source_sha256   VARCHAR NOT NULL,
+        extract_method  VARCHAR NOT NULL,
+        pages           INTEGER NOT NULL,
+        scanned_pages   INTEGER NOT NULL,
+        printed_total   DECIMAL(18, 2),
+        PRIMARY KEY (source_sha256, extract_method)
+    )
+    """,
+]
+
+ROW_COLUMNS = (
+    "row_id, extract_method, agency_id, source_sha256, page, payment_date, check_number, "
+    "vendor_name, amount, description"
+)
+REJECT_COLUMNS = "agency_id, source_sha256, page, raw_line, reason, extract_method"
+
+
+def _row_params(r: ExtractedRow) -> list:
+    return [
+        r.row_id, r.extract_method, r.agency_id, r.source_sha256, r.page,
+        r.payment_date, r.check_number, r.vendor_name, r.amount, r.description,
+    ]  # fmt: skip
+
+
+def _reject_params(r: RejectedRow) -> list:
+    return [r.agency_id, r.source_sha256, r.page, r.raw_line, r.reason, r.extract_method]
+
+
+class Staging:
+    def __init__(self, con: duckdb.DuckDBPyConnection):
+        self.con = con
+        for statement in SCHEMA:
+            con.execute(statement)
+
+    def replace_file(
+        self,
+        sha256: str,
+        method: str,
+        rows: list[ExtractedRow],
+        rejects: list[RejectedRow],
+        *,
+        pages: int,
+        scanned_pages: int,
+        printed_total: Decimal | None,
+    ) -> None:
+        """Swap in this file's output for one method. Running it twice gives the same tables."""
+        c = self.con
+        c.execute("BEGIN")
+        try:
+            c.execute(
+                "DELETE FROM rows_extracted WHERE source_sha256 = ? AND extract_method = ?",
+                [sha256, method],
+            )
+            c.execute(
+                "DELETE FROM rows_rejected WHERE source_sha256 = ? AND extract_method = ?",
+                [sha256, method],
+            )
+            c.execute(
+                "DELETE FROM file_extracts WHERE source_sha256 = ? AND extract_method = ?",
+                [sha256, method],
+            )
+            # INSERT OR REPLACE: a payment already staged from an overlapping file is kept once.
+            if rows:  # executemany refuses an empty list
+                c.executemany(
+                    f"INSERT OR REPLACE INTO rows_extracted ({ROW_COLUMNS}) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [_row_params(r) for r in rows],
+                )
+            if rejects:
+                c.executemany(
+                    f"INSERT INTO rows_rejected ({REJECT_COLUMNS}) VALUES (?,?,?,?,?,?)",
+                    [_reject_params(r) for r in rejects],
+                )
+            c.execute(
+                "INSERT INTO file_extracts VALUES (?,?,?,?,?)",
+                [sha256, method, pages, scanned_pages, printed_total],
+            )
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
