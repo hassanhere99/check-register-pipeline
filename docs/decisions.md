@@ -157,3 +157,75 @@ Options considered:
 Chosen: the third. After 3 tries the URL is marked failed and the next crawl run tries again.
 
 Status: PROPOSED, owner to confirm
+
+## PR 2: text PDF extraction
+
+### 15. Read lines of text, not pdfplumber tables
+
+Options considered:
+- pdfplumber `extract_tables()`: gives clean cells when the PDF draws ruling lines. Many registers are plain text with no ruling lines, and there it returns nothing or merges columns (not yet checked against real files), and a wrapped vendor becomes a row with empty cells that still needs special handling.
+- Word positions (`extract_words()`) with column boundaries per agency: precise, but every agency needs its own boundaries and a layout change breaks it quietly.
+- `extract_text()` then line rules: a payment line starts with a date and ends with an amount, the check number and vendor are in between. Works on any left-to-right layout with those three parts, and each rule is one regex.
+
+Chosen: line rules. They are easy to explain and to debug (print the line, see why it was rejected). The cost is that layouts the rules do not describe fail. Examples: amount in the middle of the line, check number before the date, a vendor that is a bare 4-digit number. Those lines become rejects, not wrong rows (decision 20).
+
+Status: PROPOSED, owner to confirm
+
+### 16. How wrapped vendor names are joined
+
+Options considered:
+- Use the y-gap between lines: tells wraps from new rows without text rules, but needs word coordinates and a gap threshold per layout.
+- Treat every line without a date as a wrap: no extra rules, but titles, footers and stray text would be glued onto vendors.
+- A line with no date and no amount, directly after a row on the same page, is a wrap. Header words, "Page x of y", "Run date", and total lines are recognised first and end the wrap chain.
+
+Chosen: the third. The text is appended to the previous row's vendor with one space. A rejected row also ends the chain, so its wrap cannot land on the row before it. A line with an amount but no date is a reject, not a wrap. A wrap that crosses a page break is not joined (the first line of a page starts a new chain), which is a known gap. Text before the first row of a page (titles) is ignored without a record, since it is not a payment.
+
+Status: PROPOSED, owner to confirm
+
+### 17. Amounts are Decimal, never float
+
+Options considered:
+- float: shortest to write, but 0.1 + 0.2 != 0.3, and sums of thousands of payments drift. PR 3 compares our row sum to the printed total to the cent.
+- Integer cents: exact and fast, but every display and every SQL query has to convert, and mistakes are silent.
+- Decimal in Python, DECIMAL(18,2) in DuckDB: exact, reads as money, and the schema rejects floats outright.
+
+Chosen: Decimal. The model refuses a float amount, and amounts are parsed from the printed text, never through a float. Voids are negative values.
+
+Status: PROPOSED, owner to confirm
+
+### 18. row_id: hash of agency, check number, date and amount
+
+Options considered:
+- Row number or UUID: unique, but a new version of the same register gives every row a new id, so overlapping files would double count.
+- Hash of the whole line: stable, but a changed column width or spelling in a re-issued file changes the id.
+- sha256 of agency_id, check_number, payment_date (ISO) and amount (fixed 2 decimals), joined with "|". Vendor name and page are left out on purpose, since they change when a register is re-run or re-laid out.
+
+Chosen: the third. Year-to-date registers (Dallas County) repeat old rows in each new file, and this key gives those rows the same id, so they are staged once.
+
+Known weakness: two genuine payments with the same agency, check number, date and amount collide. It matters when the check number is empty (ACH, wires), for example two identical $100 ACH payments to different vendors on one day.
+
+What the code does about it: when the same key shows up again inside one file, the second row gets the key plus its occurrence number ("|2"), so both are kept. The first occurrence has the plain key, so a later YTD file that repeats the same rows in the same order gives the same ids. What it does not cover: the same pair split across two files (the second file looks like a repeat of the first), a register that prints the same row twice by mistake (it is kept as a second payment), and reordered or corrected files where occurrence numbers shift. Adding the vendor to the key would fix some of these but make ids depend on spelling. PR 5 can revisit it after vendor standardisation, with real collisions to look at.
+
+Status: PROPOSED, owner to confirm
+
+### 19. Staging tables: `rows_extracted`, `rows_rejected`, `file_extracts`
+
+Options considered:
+- One table per method: no key conflicts, but every consumer has to union them.
+- One table with the row_id as key: simplest, but PR 3's OCR and LLM output could not sit next to the text output for comparison in PR 4.
+- One table keyed by (row_id, extract_method), plus a rejects table and a small per-file table.
+
+Chosen: the third, in the same DuckDB file as the manifest. Re-running a file deletes that file's rows for that method, then inserts, in one transaction, so a crash leaves the old rows in place. Inserts use INSERT OR REPLACE because of the key: a payment that two overlapping files both contain is stored once and `source_sha256` points at the file extracted last. Side effect: after a parser change, re-run every file of that agency with `--force`, not one. `rows_rejected` has no key (a line can be rejected twice for two reasons in future methods) and keeps the raw line and the reason. `file_extracts` holds pages, scanned pages and the grand total the register printed, which PR 3 uses to validate row sums. The manifest's `extract_status` is `done`, `partial` (at least one scanned page was skipped) or `failed` (the PDF could not be opened).
+
+Status: PROPOSED, owner to confirm
+
+### 20. Never guess: unparseable lines are rejects; scanned pages are skipped
+
+Options considered:
+- Drop lines that do not parse: clean output, but the loss is invisible.
+- Best-effort fix (swap day and month, infer an amount): more rows, but wrong rows look the same as right ones.
+- Record the raw line with a reason and move on. A page with fewer than 20 characters is counted as scanned and skipped, left for OCR in PR 3.
+
+Chosen: the third. A date that is not a real calendar date, a dated line with no amount, and an amount with no date each give a reject. Subtotal lines are skipped on purpose and the grand total is kept per file. A total line must contain an amount, so a wrapped vendor like "TOTAL WINE" is not mistaken for one.
+
+Status: PROPOSED, owner to confirm
