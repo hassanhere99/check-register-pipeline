@@ -6,7 +6,7 @@ import pytest
 from fixtures import make_pdfs as fx
 
 from crp.extract.runner import run_text
-from crp.extract.text_pdf import extract_pdf, is_scanned, parse_money
+from crp.extract.text_pdf import FileResult, extract_pdf, is_scanned, parse_money, parse_page_text
 from crp.manifest import Manifest
 from crp.models import ExtractedRow, make_row_id
 
@@ -234,7 +234,7 @@ def test_cli_extract(tmp_path, monkeypatch):
     from crp.cli import app
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("CONTACT_EMAIL", "test@example.com")
+    monkeypatch.delenv("CONTACT_EMAIL", raising=False)  # extract must not need it
     m = Manifest("data/state.duckdb")
     add_file(m, tmp_path, "clean.pdf", fx.CLEAN)
     m.close()
@@ -242,3 +242,87 @@ def test_cli_extract(tmp_path, monkeypatch):
     assert out.exit_code == 0
     assert "files=1" in out.output and "rows=5" in out.output
     assert CliRunner().invoke(app, ["extract", "--method", "ocr"]).exit_code == 2
+
+
+# ---- date forms, check ids, wrap cap (text only, no PDF needed) ------------------------------
+
+
+def parse_text(text):
+    result = FileResult()
+    drafts = parse_page_text(text, 1, result, "a1", "sha")
+    return drafts, result
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "01/05/2024 10234 ACME SUPPLY $10.00",
+        "1/5/24 10234 ACME SUPPLY $10.00",
+        "2024-01-05 10234 ACME SUPPLY $10.00",
+        "01-05-2024 10234 ACME SUPPLY $10.00",
+        "5-Jan-2024 10234 ACME SUPPLY $10.00",
+        "Jan 5, 2024 10234 ACME SUPPLY $10.00",
+        "January 5, 2024 10234 ACME SUPPLY $10.00",
+        "JANUARY 5, 2024 10234 ACME SUPPLY $10.00",
+    ],
+)
+def test_date_forms(line):
+    drafts, result = parse_text(line)
+    assert [(d.payment_date, d.check_number, d.vendor) for d in drafts] == [
+        (date(2024, 1, 5), "10234", "ACME SUPPLY")
+    ]
+    assert result.rejects == []
+
+
+def test_invalid_month_name_date_is_rejected():
+    drafts, result = parse_text("Feb 30, 2024 10234 ACME SUPPLY $10.00")
+    assert drafts == []
+    assert [r.reason for r in result.rejects] == ["unparseable date 'Feb 30, 2024'"]
+
+
+@pytest.mark.parametrize(
+    "rest,check,vendor",
+    [
+        ("123 ACME SUPPLY", "123", "ACME SUPPLY"),
+        ("ACH12345 STATE TREASURER", "ACH12345", "STATE TREASURER"),
+        ("EFT-0042 STATE TREASURER", "EFT-0042", "STATE TREASURER"),
+        ("WT1001 BANK OF EXAMPLE", "WT1001", "BANK OF EXAMPLE"),
+        ("3M COMPANY", "", "3M COMPANY"),
+        ("ACH STATE TREASURER", "", "ACH STATE TREASURER"),
+        ("10234", "", "10234"),  # an id with nothing after it is taken as the vendor
+    ],
+)
+def test_check_ids(rest, check, vendor):
+    drafts, _ = parse_text(f"01/05/2024 {rest} $10.00")
+    assert (drafts[0].check_number, drafts[0].vendor) == (check, vendor)
+
+
+def test_one_line_wrap_still_works_and_is_counted():
+    drafts, _ = parse_text("01/05/2024 10234 NORTHEAST REGIONAL $10.00\nSERVICE CENTER")
+    assert drafts[0].vendor == "NORTHEAST REGIONAL SERVICE CENTER"
+    assert drafts[0].wrap_lines == 1
+
+
+def test_wrap_is_capped_and_the_rest_is_rejected():
+    text = (
+        "01/05/2024 10234 ACME SUPPLY $10.00\n"
+        "FUND 101\nGENERAL FUND\nOPERATING ACCOUNT\nDEPARTMENT 7\n"
+        "01/06/2024 10235 NEXT VENDOR $5.00"
+    )
+    drafts, result = parse_text(text)
+    assert drafts[0].vendor == "ACME SUPPLY FUND 101 GENERAL FUND"
+    assert drafts[0].wrap_lines == 2
+    assert [(r.reason, r.raw_line) for r in result.rejects] == [
+        ("unattached text after row", "OPERATING ACCOUNT"),
+        ("unattached text after row", "DEPARTMENT 7"),
+    ]
+    assert drafts[1].vendor == "NEXT VENDOR" and drafts[1].wrap_lines == 0
+
+
+def test_wrap_lines_are_staged(manifest, tmp_path):
+    add_file(manifest, tmp_path, "w.pdf", fx.WRAPPED)
+    run_text(manifest)
+    got = manifest.con.execute(
+        "SELECT check_number, wrap_lines FROM rows_extracted ORDER BY check_number"
+    ).fetchall()
+    assert got == [("20001", 1), ("20002", 0), ("20003", 1), ("20004", 0), ("20005", 1)]

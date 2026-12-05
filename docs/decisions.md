@@ -167,7 +167,7 @@ Options considered:
 - Word positions (`extract_words()`) with column boundaries per agency: precise, but every agency needs its own boundaries and a layout change breaks it quietly.
 - `extract_text()` then line rules: a payment line starts with a date and ends with an amount, the check number and vendor are in between. Works on any left-to-right layout with those three parts, and each rule is one regex.
 
-Chosen: line rules. They are easy to explain and to debug (print the line, see why it was rejected). The cost is that layouts the rules do not describe fail. Examples: amount in the middle of the line, check number before the date, a vendor that is a bare 4-digit number. Those lines become rejects, not wrong rows (decision 20).
+Chosen: line rules. They are easy to explain and to debug (print the line, see why it was rejected). The cost is that layouts the rules do not describe fail. Examples: amount in the middle of the line, check number before the date. Those lines become rejects, not wrong rows (decision 20).
 
 Status: PROPOSED, owner to confirm
 
@@ -176,9 +176,9 @@ Status: PROPOSED, owner to confirm
 Options considered:
 - Use the y-gap between lines: tells wraps from new rows without text rules, but needs word coordinates and a gap threshold per layout.
 - Treat every line without a date as a wrap: no extra rules, but titles, footers and stray text would be glued onto vendors.
-- A line with no date and no amount, directly after a row on the same page, is a wrap. Header words, "Page x of y", "Run date", and total lines are recognised first and end the wrap chain.
+- A line with no date and no amount, directly after a row on the same page, is a wrap, up to 2 lines per row. Header words, "Page x of y", "Run date" and total lines are recognised first and end the chain.
 
-Chosen: the third. The text is appended to the previous row's vendor with one space. A rejected row also ends the chain, so its wrap cannot land on the row before it. A line with an amount but no date is a reject, not a wrap. A wrap that crosses a page break is not joined (the first line of a page starts a new chain), which is a known gap. Text before the first row of a page (titles) is ignored without a record, since it is not a payment.
+Chosen: the third. Text is appended to the previous row's vendor with one space, and the row records how many lines were joined (`wrap_lines`, 0 to 2) so wrapped rows can be audited later. A third and later line after the same row is not appended. It goes to `rows_rejected` as "unattached text after row", because a block like "FUND 101 / GENERAL FUND / OPERATING ACCOUNT" is more likely a heading than a vendor that wraps three times. The cost is that a real 3-line vendor name is cut and its tail is rejected (visible, not silent). The cap of 2 is a guess to revisit on real files. A rejected row also ends the chain, so its wrap cannot land on the row before it. A line with an amount but no date is a reject. A wrap that crosses a page break is not joined. Text before the first row of a page (titles) is ignored without a record, since it is not a payment. Known gap: the first 2 lines of a heading block that follows a row are still glued on, so check `wrap_lines = 2` rows first when auditing.
 
 Status: PROPOSED, owner to confirm
 
@@ -215,7 +215,7 @@ Options considered:
 - One table with the row_id as key: simplest, but PR 3's OCR and LLM output could not sit next to the text output for comparison in PR 4.
 - One table keyed by (row_id, extract_method), plus a rejects table and a small per-file table.
 
-Chosen: the third, in the same DuckDB file as the manifest. Re-running a file deletes that file's rows for that method, then inserts, in one transaction, so a crash leaves the old rows in place. Inserts use INSERT OR REPLACE because of the key: a payment that two overlapping files both contain is stored once and `source_sha256` points at the file extracted last. Side effect: after a parser change, re-run every file of that agency with `--force`, not one. `rows_rejected` has no key (a line can be rejected twice for two reasons in future methods) and keeps the raw line and the reason. `file_extracts` holds pages, scanned pages and the grand total the register printed, which PR 3 uses to validate row sums. The manifest's `extract_status` is `done`, `partial` (at least one scanned page was skipped) or `failed` (the PDF could not be opened).
+Chosen: the third, in the same DuckDB file as the manifest. Re-running a file deletes that file's rows for that method, then inserts, in one transaction, so a crash leaves the old rows in place. Inserts use INSERT OR REPLACE because of the key: a payment that two overlapping files both contain is stored once and `source_sha256` points at the file extracted last. Side effect: after a parser change, re-run every file of that agency with `--force`, not one. `rows_rejected` has no key (a line can be rejected twice for two reasons in future methods) and keeps the raw line and the reason. `rows_extracted` also has `wrap_lines` (decision 16). `file_extracts` holds pages, scanned pages and the grand total the register printed, which PR 3 uses to validate row sums. The manifest's `extract_status` is `done`, `partial` (at least one scanned page was skipped) or `failed` (the PDF could not be opened).
 
 Status: PROPOSED, owner to confirm
 
@@ -227,5 +227,38 @@ Options considered:
 - Record the raw line with a reason and move on. A page with fewer than 20 characters is counted as scanned and skipped, left for OCR in PR 3.
 
 Chosen: the third. A date that is not a real calendar date, a dated line with no amount, and an amount with no date each give a reject. Subtotal lines are skipped on purpose and the grand total is kept per file. A total line must contain an amount, so a wrapped vendor like "TOTAL WINE" is not mistaken for one.
+
+Status: PROPOSED, owner to confirm
+
+### 21. Date forms accepted at the start of a line
+
+Options considered:
+- Only numeric dates (MM/DD/YYYY, YYYY-MM-DD): simplest, but some registers print "Jan 5, 2024".
+- Any date a library can guess (dateutil): covers everything, and guesses day/month order silently.
+- A fixed list of forms, each a regex plus a strptime format: 01/05/2024, 1/5/24, 2024-01-05, 01-05-2024, 5-Jan-2024, Jan 5, 2024, January 5, 2024.
+
+Chosen: the fixed list. Numeric dates are read month first (US registers). A month-name date spans several tokens, so the rest of the line is cut after the matched text, not after one token. A line that matches a form but is not a real date ("Feb 30, 2024") is a reject with the reason. Month-first order for 01-05-2024 is an assumption: a register that prints day first would parse wrongly when the day is 12 or less, and nothing flags it.
+
+Status: PROPOSED, owner to confirm
+
+### 22. Check and payment ids
+
+Options considered:
+- Digits only, 4 or more: misses ACH and wire ids and short check numbers.
+- Any first token after the date: takes the vendor's first word as an id when there is no id column.
+- 3+ digits, or 1-4 letters then an optional dash and 3+ digits (10234, ACH12345, EFT-0042, WT1001), only if at least one more token sits between it and the amount. The id is stored as a string exactly as printed.
+
+Chosen: the third. "3M COMPANY" is not an id (it does not fit the pattern), and a line with only one token between date and amount treats it as the vendor. Remaining ambiguity: a vendor whose first word is 3+ digits or letters-plus-digits, on a register with no id column ("123 MAIN ST PROPERTIES", "A100 SERVICES"), is read as check number plus vendor. The row is still staged, but `check_number` is wrong and so is its `row_id` input. It shows up as a check number that is unique per row where the rest of the file has blanks.
+
+Status: PROPOSED, owner to confirm
+
+### 23. CONTACT_EMAIL is required by crawl only
+
+Options considered:
+- Keep one `get_settings()` that always demands it: extract and later stages would fail for a reason that has nothing to do with them.
+- Move the check into the crawl command: a second place that reads settings.
+- A `require_email` argument on `get_settings()`, true by default, which extract sets to false.
+
+Chosen: the argument. Crawl behaves as before, and the email is only needed where it goes into a User-Agent.
 
 Status: PROPOSED, owner to confirm

@@ -45,7 +45,7 @@ def extract(
     if method != "text":
         typer.echo(f"Unknown method {method!r}. Only 'text' exists so far.", err=True)
         raise typer.Exit(2)
-    settings = get_settings()
+    settings = get_settings(require_email=False)  # extract makes no requests
     manifest = Manifest(settings.db_path)
     try:
         summary = run_text(manifest, agency=agency, force=force)

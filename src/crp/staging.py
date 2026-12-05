@@ -19,6 +19,7 @@ SCHEMA = [
         vendor_name     VARCHAR NOT NULL,
         amount          DECIMAL(18, 2) NOT NULL,
         description     VARCHAR,
+        wrap_lines      INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (row_id, extract_method)
     )
     """,
@@ -47,7 +48,7 @@ SCHEMA = [
 
 ROW_COLUMNS = (
     "row_id, extract_method, agency_id, source_sha256, page, payment_date, check_number, "
-    "vendor_name, amount, description"
+    "vendor_name, amount, description, wrap_lines"
 )
 REJECT_COLUMNS = "agency_id, source_sha256, page, raw_line, reason, extract_method"
 
@@ -56,6 +57,7 @@ def _row_params(r: ExtractedRow) -> list:
     return [
         r.row_id, r.extract_method, r.agency_id, r.source_sha256, r.page,
         r.payment_date, r.check_number, r.vendor_name, r.amount, r.description,
+        r.wrap_lines,
     ]  # fmt: skip
 
 
@@ -100,7 +102,7 @@ class Staging:
             if rows:  # executemany refuses an empty list
                 c.executemany(
                     f"INSERT OR REPLACE INTO rows_extracted ({ROW_COLUMNS}) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     [_row_params(r) for r in rows],
                 )
             if rejects:

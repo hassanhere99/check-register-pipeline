@@ -30,6 +30,7 @@ class ExtractedRow(BaseModel):
     vendor_name: str = Field(min_length=1)  # as printed, cleaned up in PR 5
     amount: Decimal  # negative for voids
     description: str | None = None
+    wrap_lines: int = Field(default=0, ge=0)  # lines joined onto vendor_name, for audits
     extract_method: Literal["text"]  # PR 3 adds "ocr" and "llm"
     row_id: str = ""
 

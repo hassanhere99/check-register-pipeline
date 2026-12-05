@@ -18,9 +18,25 @@ from crp.models import ExtractedRow, RejectedRow, make_row_id
 METHOD = "text"
 MIN_CHARS = 20  # below this a page counts as scanned (an image page has 0)
 
-DATE_AT_START = re.compile(r"^\s*(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})(?=\s|$)")
+MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+# 01/05/2024, 1/5/24, 2024-01-05, 01-05-2024, 5-Jan-2024, Jan 5, 2024, January 5, 2024.
+# The month-name form spans several tokens, so callers must count the tokens of the match.
+DATE_AT_START = re.compile(
+    r"^\s*(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}-\d{1,2}-\d{2,4}"
+    rf"|\d{{1,2}}-{MONTH}-\d{{2,4}}|{MONTH}\.?\s+\d{{1,2}},?\s+\d{{4}})(?=\s|$)",
+    re.I,
+)
+DATE_FORMATS = (
+    "%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%m-%d-%Y", "%m-%d-%y",
+    "%d-%b-%Y", "%d-%b-%y", "%b %d %Y",
+)  # fmt: skip
+MAX_WRAP_LINES = 2
 MONEY = re.compile(r"^[(-]*\$?-?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}\)?-?$")
-CHECK_NUMBER = re.compile(r"^\d{4,}$")
+# 3+ digits, or 1-4 letters then 3+ digits with an optional dash: 10234, ACH12345, EFT-0042.
+CHECK_NUMBER = re.compile(r"^(?:\d{3,}|[A-Za-z]{1,4}-?\d{3,})$")
 # Header lines are made only of these words. A vendor name never is.
 HEADER_WORDS = {
     "date", "check", "number", "no", "no.", "num", "#", "vendor", "payee", "name", "amount",
@@ -42,10 +58,15 @@ def is_scanned(page) -> bool:
 
 def parse_date(text: str) -> date:
     """Raises ValueError for anything that is not a real calendar date."""
-    if "-" in text:
-        return datetime.strptime(text, "%Y-%m-%d").date()
-    year = text.rsplit("/", 1)[1]
-    return datetime.strptime(text, "%m/%d/%Y" if len(year) == 4 else "%m/%d/%y").date()
+    # Month names are cut to three letters ("January" -> "Jan") so one %b format covers them.
+    text = re.sub(r"([A-Za-z]{3})[A-Za-z]*\.?", lambda m: m.group(1).title(), text)
+    text = text.replace(",", "")
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(text)
 
 
 def parse_money(token: str) -> Decimal:
@@ -66,6 +87,7 @@ class _Draft:
     vendor: str
     amount: Decimal
     description: str | None
+    wrap_lines: int = 0
 
 
 @dataclass
@@ -110,8 +132,11 @@ def parse_page_text(text: str, page_no: int, result: FileResult, agency_id: str,
             if money_at:
                 reject(line, "amount but no date")
                 prev = None
-            elif prev:
+            elif prev and prev.wrap_lines < MAX_WRAP_LINES:
                 prev.vendor += " " + line.strip()  # wrapped vendor name
+                prev.wrap_lines += 1
+            elif prev:  # past the cap: more likely a heading than part of the vendor
+                reject(line, "unattached text after row")
             continue
 
         prev = None
@@ -124,9 +149,10 @@ def parse_page_text(text: str, page_no: int, result: FileResult, agency_id: str,
             reject(line, "no amount found")
             continue
         last = money_at[-1]
-        rest = tokens[1:last]
+        rest = tokens[len(m.group(1).split()) : last]
         check = ""
-        if rest and CHECK_NUMBER.match(rest[0]):
+        # The id must be followed by a vendor token, so "3M" or a lone number is not an id.
+        if len(rest) >= 2 and CHECK_NUMBER.match(rest[0]):
             check, rest = rest[0], rest[1:]
         vendor = " ".join(rest).rstrip(" $")
         if not vendor:
@@ -156,7 +182,7 @@ def extract_pdf(path: Path, agency_id: str, sha256: str) -> FileResult:
                     agency_id=agency_id, source_sha256=sha256, page=d.page,
                     payment_date=d.payment_date, check_number=d.check_number,
                     vendor_name=d.vendor, amount=d.amount, description=d.description,
-                    extract_method=METHOD,
+                    extract_method=METHOD, wrap_lines=d.wrap_lines,
                 )  # fmt: skip
                 n = seen[row.row_id] = seen.get(row.row_id, 0) + 1
                 if n > 1:  # same key again inside one file: a second payment, see decision 18
