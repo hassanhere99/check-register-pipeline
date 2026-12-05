@@ -369,7 +369,7 @@ Options considered:
 - Compare as float: never. 0.1 + 0.2 is not 0.3.
 - Decimal equality, no tolerance.
 
-Chosen: the third. Gold amounts are typed with 2 decimals and extracted amounts are `DECIMAL(18,2)`, so equal means equal. Vendor names are the only field normalised, and only for whitespace and case, so a dropped period or a misread letter still counts as an error. Check numbers are compared as strings (leading zeros matter), dates as dates.
+Chosen: the third. Gold amounts are typed with 2 decimals and extracted amounts are `DECIMAL(18,2)`, so equal means equal. Vendor names are the only field normalised, and only for whitespace and case, so a dropped period or a misread letter still counts as an error. Check numbers are compared as strings, so `00123` and `123` differ. When two check numbers differ only by leading zeros, the field still counts as wrong, but the mismatch is labelled `check_number_leading_zero_only` and tallied in its own column and printed line. Spreadsheets drop leading zeros, so this is more likely a gold file mistake than an extractor bug, and the gold README tells the owner to format that column as Text. Dates are compared as dates.
 
 Status: PROPOSED, owner to confirm
 
@@ -380,7 +380,7 @@ Options considered:
 - Report only the LLM cost: honest, but leaves the comparison between methods blank.
 - Report each method in its own unit, labelled in a `cost_unit` column.
 
-Chosen: the third. LLM: tokens from `llm_calls` for the gold pages times the prices from `.env` (decision 28), divided by pages evaluated, in USD. If either price is blank the cell says "price not set". OCR: mean `ocr_seconds` per page from `ocr_pages`. Text: "~0", compute only. This does not make the three comparable in one number. It says how much each costs in what it really consumes. Known limits: `llm_calls` keeps every call across re-runs (`--force`), so a page processed twice is counted at twice the cost. Retries inside one run are real spend and are counted. The cost is measured on the gold pages only, so it is a sample of the register's layout.
+Chosen: the third. LLM: tokens from `llm_calls` for the gold pages times the prices from `.env` (decision 28), divided by pages evaluated, in USD. If either price is blank the cell says "price not set". OCR: mean `ocr_seconds` per page from `ocr_pages`. Text: "~0", compute only. This does not make the three comparable in one number. It says how much each costs in what it really consumes. LLM cost per page uses only the latest `llm_calls` row per (file, page, method), so a `--force` re-run does not double a page's cost. All calls stay in the table, and `crp eval` prints a separate line "LLM spend on gold pages, re-runs included" with the total over every call, which is what was actually paid. `ocr_pages` has one row per page (re-runs replace it), so it needs no such handling. The cost is measured on the gold pages only, so it is a sample of the register's layout.
 
 Status: PROPOSED, owner to confirm
 
