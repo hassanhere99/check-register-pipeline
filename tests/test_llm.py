@@ -13,7 +13,7 @@ from fixtures import make_pdfs as fx
 from fixtures.helpers import add_file, count, status
 from tenacity import wait_none
 
-from crp.extract.llm import LlmExtractor, make_extractor
+from crp.extract.llm import LlmExtractor, make_extractor, parse_item
 from crp.extract.runner import run_llm
 
 D = Decimal
@@ -173,6 +173,36 @@ def test_scanned_page_is_sent_as_a_png(tmp_path):
     assert png.startswith(b"\x89PNG") and second[0]["source"]["media_type"] == "image/png"
     assert result.calls[1].input_kind == "image"
     assert len(result.rows) == 1  # on an image page the row cannot be checked against text
+
+
+def grounded(item, text):
+    return not isinstance(parse_item(item, 1, "a1", "sha", text), str)
+
+
+def test_amounts_and_check_numbers_match_whole_tokens_only():
+    text = "01/05/2024 10234 ACME PAVING $1,500.00"
+    ok = row("2024-01-05", "10234", "ACME PAVING", "1500.00")
+    assert grounded(ok, text)
+    assert grounded(ok, "01/05/2024 10234 ACME PAVING 1500.00")  # no $ or comma in the text
+    assert not grounded({**ok, "amount": "500.00"}, text)  # inside 1500.00 is not a match
+    assert not grounded({**ok, "check_number": "234"}, text)  # nor is part of 10234
+    assert grounded(
+        row("2024-01-05", "10234", "ACME PAVING", "-75.50"), text.replace("1,500.00", "75.50-")
+    )
+    assert grounded(
+        row("2024-01-05", "10234", "ACME PAVING", "-75.50"), text.replace("$1,500.00", "($75.50)")
+    )
+
+
+def test_vendor_words_match_whole_words_ignoring_case():
+    text = "01/05/2024 10234 Acme Paving Co. $10.00"
+    assert grounded(row("2024-01-05", "10234", "ACME PAVING CO.", "10.00"), text)
+    assert not grounded(
+        row("2024-01-05", "10234", "ACME", "10.00"), "01/05/2024 10234 ACMEX PAVING $10.00"
+    )
+    assert not grounded(
+        row("2024-01-05", "10234", "ACME", "10.00"), "01/05/2024 10234 ACME-X PAVING $10.00"
+    )
 
 
 # ---- failures and retries ---------------------------------------------------------------------

@@ -97,9 +97,16 @@ def is_retryable(e: BaseException) -> bool:
     )
 
 
-def _squash(text: str) -> str:
-    """Casefold, drop $ and thousands commas, collapse whitespace, so wraps still match."""
-    return re.sub(r"\s+", " ", text.replace("$", "").replace(",", "")).casefold()
+TOKEN = re.compile(r"[a-z0-9&](?:[a-z0-9.&'/-]*[a-z0-9])?")
+
+
+def _tokens(text: str) -> set[str]:
+    """Lowercase words and numbers. "$1,500.00", "(75.50)" and "75.50-" give 1500.00 and 75.50.
+
+    Matching whole tokens is what keeps 500.00 from being found inside 1500.00.
+    """
+    text = re.sub(r"(?<=\d),(?=\d)", "", text.replace("$", "")).casefold()
+    return set(TOKEN.findall(text))
 
 
 def parse_item(
@@ -129,16 +136,16 @@ def parse_item(
         return "; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors())
     if page_text is not None:
         # The model may not invent a row on a page where we can check: its amount, vendor and
-        # check number must all appear in the text layer. Image pages cannot be checked this way.
-        haystack = _squash(page_text)
-        words = set(haystack.split())
+        # check number must all appear in the text layer as whole tokens. Image pages cannot be
+        # checked this way.
+        found = _tokens(page_text)
         missing = []
-        if f"{abs(row.amount):.2f}" not in haystack:
+        if f"{abs(row.amount):.2f}" not in found:
             missing.append("amount")
-        if row.check_number and _squash(row.check_number) not in words:
+        if row.check_number and not _tokens(row.check_number) <= found:
             missing.append("check_number")
         # Word by word: a wrapped vendor has the amount printed between its two lines.
-        if not set(_squash(row.vendor_name).split()) <= words:
+        if not _tokens(row.vendor_name) <= found:
             missing.append("vendor_name")
         if missing:
             return f"{' and '.join(missing)} not found in page text"
