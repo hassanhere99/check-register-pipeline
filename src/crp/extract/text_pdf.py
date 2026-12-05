@@ -158,6 +158,9 @@ def parse_page_text(text: str, page_no: int, result: FileResult, agency_id: str,
         if not vendor:
             reject(line, "no vendor found")
             continue
+        if re.fullmatch(r"[\d\s]+", vendor):  # e.g. "10234": an id with no name after it
+            reject(line, "vendor looks like an id, no vendor name")
+            continue
         prev = _Draft(
             page=page_no, raw_line=line.strip(), payment_date=payment_date,
             check_number=check, vendor=vendor, amount=parse_money(tokens[last]),

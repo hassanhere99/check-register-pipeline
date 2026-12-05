@@ -289,12 +289,18 @@ def test_invalid_month_name_date_is_rejected():
         ("WT1001 BANK OF EXAMPLE", "WT1001", "BANK OF EXAMPLE"),
         ("3M COMPANY", "", "3M COMPANY"),
         ("ACH STATE TREASURER", "", "ACH STATE TREASURER"),
-        ("10234", "", "10234"),  # an id with nothing after it is taken as the vendor
     ],
 )
 def test_check_ids(rest, check, vendor):
     drafts, _ = parse_text(f"01/05/2024 {rest} $10.00")
     assert (drafts[0].check_number, drafts[0].vendor) == (check, vendor)
+
+
+@pytest.mark.parametrize("rest", ["10234", "10234 5678"])
+def test_vendor_that_is_only_digits_is_rejected(rest):
+    drafts, result = parse_text(f"01/05/2024 {rest} $5.00")
+    assert drafts == []
+    assert [r.reason for r in result.rejects] == ["vendor looks like an id, no vendor name"]
 
 
 def test_one_line_wrap_still_works_and_is_counted():
