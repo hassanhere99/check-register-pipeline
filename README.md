@@ -19,3 +19,5 @@ in `docs/decisions.md`.
 
 `sources.csv` lists the pages to crawl. Rows with `verified=no` were found by search and have not
 been fetched by a human yet. Check them before relying on them.
+If an index page links to files on another host, add that host to the `file_hosts` column
+(semicolon-separated). The crawl summary shows `offhost_links` when such links were seen.

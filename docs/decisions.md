@@ -44,7 +44,7 @@ Options considered:
 - BeautifulSoup or lxml: robust, but an extra dependency for one job (collect `<a href>`).
 - html.parser from the standard library: no dependency, handles quoting, resolves relative links with urljoin.
 
-Chosen: html.parser. A link counts only if it is an `<a href>`, http(s), on the same host (exact netloc match) as the index page, and its path ends in .pdf, .xlsx or .csv. Nothing else is followed and there is no recursion into sub-pages. The cost is that file links hosted on a CDN or document service, and links with no extension (for example `/DocumentCenter/View/123`), are missed.
+Chosen: html.parser. A link counts only if it is an `<a href>`, http(s), on the same host (exact netloc match) as the index page, and its path ends in .pdf, .xlsx or .csv. Nothing else is followed and there is no recursion into sub-pages. Links with no extension (for example `/DocumentCenter/View/123`) are missed. Other hosts are handled by decision 12.
 
 Status: PROPOSED, owner to confirm
 
@@ -66,7 +66,7 @@ Options considered:
 - urllib.robotparser with its own fetch (`read()`): standard library, but it treats 401/403 as disallow-all and does not use our User-Agent or rate limit.
 - urllib.robotparser for parsing, our own fetch: our headers, our delay, our rule for error codes.
 
-Chosen: our own fetch, robotparser for the rules. 200 parses the rules, 4xx means no robots.txt so everything is allowed (RFC 9309), 5xx or a network error means disallow everything for this run. Rules are cached per scheme and host for the run. Redirects are followed by hand so every hop is checked.
+Chosen: our own fetch, robotparser for the rules. 200 parses the rules, 4xx means no robots.txt so everything is allowed (RFC 9309), 5xx or a network error means disallow everything for this run. Rules are cached per scheme and host for the run. Redirects are followed by hand so every hop is checked. Decision 13 covers redirects on robots.txt itself.
 
 Status: PROPOSED, owner to confirm
 
@@ -88,7 +88,7 @@ Options considered:
 - tenacity decorator with stop_after_attempt(3) and wait_exponential: declarative, readable in an interview.
 - More tries with longer waits: better odds on a flaky server, worse manners.
 
-Chosen: tenacity, max 3 tries, retry on 429, 5xx and transport errors (timeouts, connection resets), wait 2 s then 4 s. A 404 or 403 fails at once. After the last try the URL counts as failed and the crawl continues with the next one. Retry-After headers are not read yet.
+Chosen: tenacity, max 3 tries, retry on 429, 5xx and transport errors (timeouts, connection resets), wait 2 s then 4 s. A 404 or 403 fails at once. After the last try the URL counts as failed and the crawl continues with the next one. Retry-After is handled as in decision 14.
 
 Status: PROPOSED, owner to confirm
 
@@ -122,5 +122,38 @@ Options considered:
 - Read .env ourselves and exit if CONTACT_EMAIL is missing or still the example value.
 
 Chosen: the last one. Real environment variables take precedence over .env.
+
+Status: PROPOSED, owner to confirm
+
+### 12. Cross-host file links need an explicit allowlist (`file_hosts` in sources.csv)
+
+Options considered:
+- Follow any host linked from an index page: catches document servers, but one stray link sends the crawler to hosts nobody chose, and robots.txt and rate limits for those hosts were never reviewed.
+- Same host only, silently: safe, but a source that serves its PDFs from another host yields zero files and nothing says why.
+- Same host plus an optional per-source `file_hosts` list (semicolon-separated), with every other file-looking link logged and counted: safe by default, and the owner opts in per source.
+
+Chosen: the third. Links to PDF/XLSX/CSV files on a host that is not allowed are logged at INFO with the host and counted as `offhost_links` in the summary. Allowed hosts go through the same robots.txt check and per-host delay as any other host. The cost is a manual step per source.
+
+Status: PROPOSED, owner to confirm
+
+### 13. robots.txt redirects: follow up to 5 hops, then disallow
+
+Options considered:
+- Do not follow redirects: simple, but http to https or bare to www is common, and the redirect response would be read as "no robots.txt" and allow everything.
+- Let httpx follow redirects: short, but hops skip our per-host delay and cross-host hops are invisible.
+- Follow by hand, max 5 hops (RFC 9309), every hop rate limited. If it still ends in a redirect or loops, treat robots.txt as unreadable and disallow.
+
+Chosen: the third. Failing closed on a loop costs one skipped site, and failing open could crawl something the owner asked us not to.
+
+Status: PROPOSED, owner to confirm
+
+### 14. Retry-After on 429 and 503: honour whole seconds, cap at 60
+
+Options considered:
+- Ignore it: simplest, but retrying sooner than the server asked is rude.
+- Honour it fully, including HTTP-dates: correct, but a server can stall the crawl for hours.
+- Honour a number of seconds, wait the longer of that and our own backoff, cap at 60 s. The HTTP-date form is ignored and falls back to backoff.
+
+Chosen: the third. After 3 tries the URL is marked failed and the next crawl run tries again.
 
 Status: PROPOSED, owner to confirm
