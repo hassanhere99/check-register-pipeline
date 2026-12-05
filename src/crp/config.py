@@ -31,10 +31,17 @@ class Settings:
     # Dollars per million tokens, from the provider's pricing page. None until filled in .env.
     llm_price_in_per_mtok: Decimal | None = None
     llm_price_out_per_mtok: Decimal | None = None
+    gcp_project: str = ""
+    bq_dataset: str = "check_registers"
+    bq_location: str = "US"
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / "state.duckdb"
+
+    @property
+    def export_dir(self) -> Path:
+        return self.data_dir / "export"
 
     @property
     def raw_dir(self) -> Path:
@@ -78,4 +85,7 @@ def get_settings(require_email: bool = True) -> Settings:
         llm_model=os.environ.get("LLM_MODEL", ""),
         llm_price_in_per_mtok=_price("LLM_PRICE_IN_PER_MTOK"),
         llm_price_out_per_mtok=_price("LLM_PRICE_OUT_PER_MTOK"),
+        gcp_project=os.environ.get("GCP_PROJECT", "").strip(),
+        bq_dataset=os.environ.get("BQ_DATASET", "").strip() or "check_registers",
+        bq_location=os.environ.get("BQ_LOCATION", "").strip() or "US",
     )
