@@ -124,8 +124,16 @@ def run_llm(
     summary = Summary()
     for f in manifest.files_to_extract(agency, force, "llm_status"):
         summary.files += 1
+
+        def record(call: llm.LlmCall, sha: str = f.sha256) -> None:
+            # Written as each call returns. llm_calls is an append-only spend log, so it is not
+            # part of the file's replace_file transaction and a failed file keeps its calls.
+            staging.add_llm_calls(sha, [call])
+            summary.input_tokens += call.input_tokens
+            summary.output_tokens += call.output_tokens
+
         try:
-            result = extractor.extract_pdf(Path(f.raw_path), f.agency_id, f.sha256)
+            result = extractor.extract_pdf(Path(f.raw_path), f.agency_id, f.sha256, record)
         except Exception as e:  # e.g. a bad API key, or a PDF that cannot be opened
             log.error("llm failed %s: %s", f.url, e)
             manifest.set_status(f.url, f.sha256, "failed", "llm_status")
@@ -138,7 +146,6 @@ def run_llm(
             pages_extracted=result.pages - len(result.failed_pages),
             pages_read=[p for p in range(1, result.pages + 1) if p not in result.failed_pages],
         )  # fmt: skip
-        staging.add_llm_calls(f.sha256, result.calls)
         status = "partial" if result.failed_pages else "done"
         manifest.set_status(f.url, f.sha256, status, "llm_status")
         log.info(
@@ -148,6 +155,4 @@ def run_llm(
         summary.pages_read += result.pages - len(result.failed_pages)
         summary.rows += len(result.rows)
         summary.rejects += len(result.rejects)
-        summary.input_tokens += sum(c.input_tokens for c in result.calls)
-        summary.output_tokens += sum(c.output_tokens for c in result.calls)
     return summary

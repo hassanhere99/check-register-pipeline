@@ -11,6 +11,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -205,7 +206,18 @@ class LlmExtractor:
             None,
         )
 
-    def extract_pdf(self, path: Path, agency_id: str, sha256: str) -> LlmResult:
+    def extract_pdf(
+        self,
+        path: Path,
+        agency_id: str,
+        sha256: str,
+        on_call: Callable[[LlmCall], None] | None = None,
+    ) -> LlmResult:
+        """Read every page. on_call gets each LlmCall as soon as its API call returns.
+
+        A file can fail on page 3 after pages 1 and 2 were paid for. The caller records the calls
+        through on_call, so they are kept even when this method raises and no result comes back.
+        """
         result = LlmResult()
         seen: dict[str, int] = {}
         with pdfplumber.open(path) as pdf:
@@ -214,10 +226,14 @@ class LlmExtractor:
                 content, kind, page_text = self._page_content(path, page_no, page)
                 if kind == "image":
                     result.scanned_pages.append(page_no)
-                self._read_page(result, content, kind, page_text, page_no, agency_id, sha256, seen)
+                self._read_page(
+                    result, content, kind, page_text, page_no, agency_id, sha256, seen, on_call
+                )
         return result
 
-    def _read_page(self, result, content, kind, page_text, page_no, agency_id, sha256, seen):
+    def _read_page(
+        self, result, content, kind, page_text, page_no, agency_id, sha256, seen, on_call=None
+    ):
         def reject(raw: str, reason: str):
             result.rejects.append(
                 RejectedRow(
@@ -235,13 +251,14 @@ class LlmExtractor:
             result.failed_pages.append(page_no)
             reject(f"<page {page_no}>", f"API failed after {MAX_ATTEMPTS} attempts: {e}")
             return
-        result.calls.append(
-            LlmCall(
+        call = LlmCall(
                 page=page_no, input_kind=kind, model=getattr(reply, "model", None) or self.model,
                 input_tokens=reply.usage.input_tokens, output_tokens=reply.usage.output_tokens,
                 latency_seconds=time.perf_counter() - started, created_at=datetime.now(UTC),
-            )
         )  # fmt: skip
+        result.calls.append(call)
+        if on_call:
+            on_call(call)  # recorded now: the rest of the file may still fail
 
         blocks = [b for b in reply.content if b.type == "tool_use" and b.name == TOOL_NAME]
         if getattr(reply, "stop_reason", None) == "max_tokens" or not blocks:

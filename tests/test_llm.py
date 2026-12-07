@@ -309,6 +309,44 @@ def test_run_llm_marks_failed_on_a_fatal_error(manifest, tmp_path):
     assert count(manifest, "rows_extracted") == 0
 
 
+def four_pages():
+    return [
+        [fx.HEADER, (f"04/0{n}/2024", f"4000{n}", f"VENDOR {n}", "$5.00")] for n in (1, 2, 3, 4)
+    ]
+
+
+def test_calls_made_before_a_failure_are_kept(manifest, tmp_path):
+    sha = add_file(manifest, tmp_path, "four.pdf", four_pages())
+    fatal = api_error(anthropic.BadRequestError, 400)  # not retryable: stops the file on page 3
+    ex, client = extractor(reply([], tokens=(100, 20)), reply([], tokens=(110, 22)), fatal)
+    summary = run_llm(manifest, ex)
+    assert summary.failed == 1 and status(manifest, sha, "llm_status") == "failed"
+    assert len(client.calls) == 3
+    assert manifest.con.execute("SELECT page FROM llm_calls ORDER BY page").fetchall() == [
+        (1,), (2,),
+    ]  # fmt: skip
+    assert count(manifest, "rows_extracted") == 0 and count(manifest, "file_extracts") == 0
+    assert (summary.input_tokens, summary.output_tokens) == (210, 42)
+
+
+def test_calls_are_recorded_as_each_one_returns(tmp_path):
+    seen = []
+    ex, _ = extractor(reply([]), reply([]), api_error(anthropic.BadRequestError, 400))
+    path = fx.write_pdf(tmp_path / "f.pdf", four_pages())
+    with pytest.raises(anthropic.BadRequestError):
+        ex.extract_pdf(path, "a1", "sha-f", seen.append)
+    assert [c.page for c in seen] == [1, 2]
+
+
+def test_a_failed_file_that_is_run_again_adds_its_new_calls_to_the_old(manifest, tmp_path):
+    add_file(manifest, tmp_path, "four.pdf", four_pages())
+    fatal = api_error(anthropic.BadRequestError, 400)
+    run_llm(manifest, extractor(reply([]), fatal)[0])
+    ok = extractor(*[reply([]) for _ in range(4)])[0]
+    assert run_llm(manifest, ok, force=True).failed == 0
+    assert count(manifest, "llm_calls") == 1 + 4  # the first run's call was paid for too
+
+
 # ---- settings and CLI -------------------------------------------------------------------------
 
 
