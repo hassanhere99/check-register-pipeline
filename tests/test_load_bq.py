@@ -182,6 +182,7 @@ def seed(tmp_path):
     )
     m.con.execute("INSERT INTO vendors VALUES ('v1', 'ACME', 'a1', 1, 1)")
     m.con.execute("INSERT INTO vendor_aliases VALUES ('v1', 'ACME', 1)")
+    m.con.execute("INSERT INTO pipeline_meta VALUES ('vendor_scope', 'agency')")
     m.close()
 
 
@@ -218,7 +219,8 @@ def test_cli_load_without_project_fails_before_any_client(tmp_path, monkeypatch)
     seed(tmp_path)
     monkeypatch.delenv("GCP_PROJECT", raising=False)
     monkeypatch.setattr("crp.load_bq.make_client", lambda p: pytest.fail("client was created"))
-    assert CliRunner().invoke(app, ["load"]).exit_code == 2
+    out = CliRunner().invoke(app, ["load"])
+    assert out.exit_code == 2 and "GCP_PROJECT in .env or as an environment variable" in out.output
 
 
 def test_cli_export_stops_when_vendors_are_not_matched(tmp_path, monkeypatch):
@@ -250,3 +252,15 @@ def test_cli_month_mode_warns_and_dry_run_names_the_mode(tmp_path, monkeypatch):
     assert out.exit_code == 0 and "BQ_PARTITIONING=month: partitioned by MONTH" in out.output
     monkeypatch.setenv("BQ_PARTITIONING", "weekly")
     assert CliRunner().invoke(app, ["load", "--dry-run"]).exit_code != 0
+
+
+def test_cli_export_prints_the_match_scope_and_writes_it_to_the_file(tmp_path, monkeypatch):
+    import duckdb
+
+    monkeypatch.chdir(tmp_path)
+    seed(tmp_path)
+    out = CliRunner().invoke(app, ["export"])
+    assert out.exit_code == 0, out.output
+    assert "vendor_scope=agency" in out.output
+    got = duckdb.sql("SELECT DISTINCT vendor_scope FROM 'data/export/payments.parquet'").fetchall()
+    assert got == [("agency",)]

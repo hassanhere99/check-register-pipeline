@@ -32,6 +32,7 @@ def m(manifest):
     Staging(manifest.con)
     manifest.con.execute("INSERT INTO vendors VALUES ('v1', 'ACME', 'a1', 1, 3)")
     manifest.con.execute("INSERT INTO vendor_aliases VALUES ('v1', 'ACME', 3)")
+    manifest.con.execute("INSERT INTO pipeline_meta VALUES ('vendor_scope', 'agency')")
     return manifest
 
 
@@ -162,3 +163,19 @@ def test_a_row_with_no_flag_value_exports_an_empty_string(m):
     m.con.execute("UPDATE rows_final SET validation_flags = NULL")
     build_load_set(m.con, {}, T0)
     assert m.con.execute("SELECT validation_flags FROM load_payments").fetchall() == [("",)]
+
+
+def test_the_match_scope_is_a_column_on_every_payment(m):
+    add_file(m, "f1", T0)
+    add_row(m, "r1", "f1")
+    m.con.execute("UPDATE pipeline_meta SET value = 'global'")
+    build_load_set(m.con, {}, T0)
+    assert m.con.execute("SELECT vendor_scope FROM load_payments").fetchall() == [("global",)]
+
+
+def test_export_stops_when_the_match_scope_was_never_recorded(m):
+    add_file(m, "f1", T0)
+    add_row(m, "r1", "f1")
+    m.con.execute("DELETE FROM pipeline_meta")
+    with pytest.raises(ExportError, match="crp match"):
+        build_load_set(m.con, {}, T0)

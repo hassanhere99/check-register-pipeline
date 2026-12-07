@@ -160,6 +160,7 @@ def match_vendors(
             [scope, GLOBAL],
         )
         con.execute("DROP TABLE vendor_map")
+        con.execute("INSERT OR REPLACE INTO pipeline_meta VALUES ('vendor_scope', ?)", [scope])
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")

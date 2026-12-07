@@ -124,6 +124,13 @@ SCHEMA = [
         PRIMARY KEY (source_sha256, row_id)
     )
     """,
+    # Facts about how the tables were built. `crp match` writes vendor_scope (agency or global).
+    """
+    CREATE TABLE IF NOT EXISTS pipeline_meta (
+        key             VARCHAR PRIMARY KEY,
+        value           VARCHAR NOT NULL
+    )
+    """,
     # Rebuilt by `crp match`.
     """
     CREATE TABLE IF NOT EXISTS vendors (

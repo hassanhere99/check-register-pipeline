@@ -376,6 +376,7 @@ def test_cli_llm_needs_a_model_and_a_key(monkeypatch, tmp_path):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     out = CliRunner().invoke(app, ["extract", "--method", "llm"])
     assert out.exit_code != 0 and "LLM_MODEL" in out.output
+    assert "environment variable" in out.output
     monkeypatch.setenv("LLM_MODEL", "m")
-    with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY"):
+    with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY in .env or as an environment variable"):
         make_extractor("m")

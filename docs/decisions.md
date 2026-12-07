@@ -479,6 +479,8 @@ Options considered:
 
 Chosen: the flag, default `agency`. The same name in two places is not evidence of the same company. SMITH CONSTRUCTION in a Texas county and a Missouri school district are very likely two businesses, and a wrong merge is worse than a missed one: it quietly puts one company's payments on another's name, and nobody reviewing the data finds it. Inside one agency the same name is far more likely to be one payee. A test checks that two agencies with the same name stay apart by default and merge with `--scope global`. In global scope `vendors.agency_id` is null and the review pairs have no agency. Going from agency to global safely would need something besides the name (a state, an address, a tax id), which a check register does not have.
 
+Update (PR 7): `crp match` writes the scope it used to a small table, `pipeline_meta` (key `vendor_scope`, value `agency` or `global`). The load set copies it into a `vendor_scope` column on every payment, and `crp export` prints it. A smoke run showed that nothing in the exported files said which scope produced `vendor_id`, and the two give different vendors for the same data, so a reader could not tell whether two agencies' "ACME" being one vendor or two was intended. The export stops with a message to run `crp match` again if the scope was never recorded (a database matched before this change). Running `crp match` with a different scope replaces the value, and the vendor tables are rebuilt in the same transaction, so the two cannot disagree. `crp finalize` clears `vendor_id` but leaves the scope, and the export refuses rows with no `vendor_id`, so a stale scope is never exported.
+
 Status: PROPOSED, owner to confirm
 
 ### 43. vendor_id is a hash of the scope and the canonical name

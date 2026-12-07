@@ -294,8 +294,10 @@ class LlmExtractor:
 
 def make_extractor(model: str) -> LlmExtractor:
     if not model:
-        raise SystemExit("Set LLM_MODEL in .env (the model id to call).")
+        raise SystemExit(
+            "Set LLM_MODEL in .env or as an environment variable (the model id to call)."
+        )
     if not os.environ.get("ANTHROPIC_API_KEY"):
-        raise SystemExit("Set ANTHROPIC_API_KEY in .env.")
+        raise SystemExit("Set ANTHROPIC_API_KEY in .env or as an environment variable.")
     # max_retries=0: the SDK retries by default, which would stack on our own 3 attempts.
     return LlmExtractor(anthropic.Anthropic(max_retries=0), model)

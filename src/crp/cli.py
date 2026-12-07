@@ -11,7 +11,7 @@ from crp import load_bq
 from crp.agencies import check_agencies, final_agency_ids, read_agencies
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
-from crp.export import ExportError, export_all
+from crp.export import ExportError, export_all, vendor_scope
 from crp.extract.llm import make_extractor
 from crp.extract.ocr import DEFAULT_DPI
 from crp.extract.runner import run_llm, run_ocr, run_text
@@ -256,12 +256,15 @@ def _export(settings) -> dict:
             typer.echo("rows_final is empty. Run `crp finalize` and `crp match` first.", err=True)
             raise typer.Exit(2)
         try:
-            return export_all(manifest.con, settings.export_dir, names)
+            files = export_all(manifest.con, settings.export_dir, names)
+            scope = vendor_scope(manifest.con)
         except ExportError as e:
             typer.echo(str(e), err=True)
             raise typer.Exit(2) from None
     finally:
         manifest.close()
+    typer.echo(f"vendor_scope={scope} (the scope `crp match` used, in payments.vendor_scope)")
+    return files
 
 
 @app.command()
@@ -292,7 +295,7 @@ def load(
             typer.echo(line)
         return
     if not settings.gcp_project:
-        typer.echo("Set GCP_PROJECT in .env.", err=True)
+        typer.echo("Set GCP_PROJECT in .env or as an environment variable.", err=True)
         raise typer.Exit(2)
     if settings.bq_partitioning == "month":
         typer.echo(f"WARNING {load_bq.PARTITION_WARNING}", err=True)

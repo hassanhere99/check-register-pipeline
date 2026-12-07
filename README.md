@@ -16,7 +16,7 @@ A pipeline that turns the check registers (lists of payments) published by US lo
    - `uv run crp match` groups vendor name variants into vendors.
    - `uv run crp agencies check` checks `agencies.csv` against the sources and the rows.
 6. Export and load:
-   - `uv run crp export` writes one row per payment to `data/export/*.parquet`.
+   - `uv run crp export` writes one row per payment to `data/export/*.parquet`, and prints the match scope (`agency` or `global`) that built the vendor tables. It is also a column on every payment, `vendor_scope`.
    - `uv run crp load` replaces the BigQuery tables with load jobs.
    - `uv run crp load --dry-run` prints what would be loaded and touches nothing.
 
@@ -24,7 +24,7 @@ Each command only reads what the earlier ones wrote, so a stage can be re-run on
 
 ## What is loaded
 
-`payments` has one row per payment: `row_id`, `agency_id`, `agency_name`, `payment_date`, `check_number`, `vendor_id`, `vendor_name_raw`, `vendor_canonical`, `amount`, `description`, `chosen_method`, `final_status`, `validation_flags`, `is_void`, `source_sha256`, `n_source_files`, `loaded_at`. `validation_flags` lists the row checks a payment failed (`amount_nonzero`, `date_plausible`, `check_number_pattern`, `vendor_present`), comma-separated, and is empty when it passed all of them. `is_void` is true when the amount is negative or the vendor name ended in VOID. Flagged and void rows are loaded, not dropped. `vendors` and `vendor_aliases` hold the vendor groups.
+`payments` has one row per payment: `row_id`, `agency_id`, `agency_name`, `payment_date`, `check_number`, `vendor_id`, `vendor_scope`, `vendor_name_raw`, `vendor_canonical`, `amount`, `description`, `chosen_method`, `final_status`, `validation_flags`, `is_void`, `source_sha256`, `n_source_files`, `loaded_at`. `validation_flags` lists the row checks a payment failed (`amount_nonzero`, `date_plausible`, `check_number_pattern`, `vendor_present`), comma-separated, and is empty when it passed all of them. `is_void` is true when the amount is negative or the vendor name ended in VOID. Flagged and void rows are loaded, not dropped. `vendors` and `vendor_aliases` hold the vendor groups.
 
 ## Setup
 
@@ -82,6 +82,7 @@ uv run crp eval
 uv run crp finalize
 uv run crp match
 uv run crp agencies check
+uv run crp export
 uv run crp load --dry-run
 uv run crp load
 ```
@@ -98,7 +99,7 @@ No results yet. Numbers here will come from real runs, each with the command tha
 
 - Nothing has run on real data yet. The match thresholds and the validation rules are defaults, not findings.
 - Rows are read with line rules (a date at the start, an amount at the end). A layout with the amount in the middle or the check number before the date becomes rejects, not rows.
-- Vendor names that wrap onto a third line are cut, and the tail is rejected.
+- A vendor name can wrap onto 2 more lines after its first, so one printed on up to 3 lines is kept whole. A 4th line is rejected as unattached text. Real names that run longer are cut, and a heading right after a row can be glued on.
 - Two real payments with the same agency, check number, date and amount can collide on `row_id`, most likely with empty check numbers (ACH, wires).
 - The printed-total check can pass when two errors cancel out, and files with no passing method are still loaded, marked `unverified`.
 - About 50 gold rows cannot give an accuracy figure worth quoting, and the hard cases in it make the scores lower than the whole dataset would.

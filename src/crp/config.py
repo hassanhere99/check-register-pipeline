@@ -86,7 +86,9 @@ def get_settings(require_email: bool = True) -> Settings:
     email = os.environ.get("CONTACT_EMAIL", "")
     if require_email and (not email or email == "you@example.com"):
         # A crawler with no way to contact its owner is rude, so refuse to start.
-        raise SystemExit("Set CONTACT_EMAIL in .env (it goes into the User-Agent).")
+        raise SystemExit(
+            "Set CONTACT_EMAIL in .env or as an environment variable (it goes into the User-Agent)."
+        )
     return Settings(
         contact_email=email,
         merge_at=_score("MERGE_AT", 92),

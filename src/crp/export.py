@@ -19,6 +19,7 @@ PAYMENTS = [
     ("payment_date", "DATE"),
     ("check_number", "STRING"),
     ("vendor_id", "STRING"),
+    ("vendor_scope", "STRING"),
     ("vendor_name_raw", "STRING"),
     ("vendor_canonical", "STRING"),
     ("amount", "NUMERIC"),
@@ -61,6 +62,15 @@ class ExportError(Exception):
     pass
 
 
+def vendor_scope(con: duckdb.DuckDBPyConnection) -> str:
+    """The scope `crp match` used for the vendor tables: "agency" or "global"."""
+    Staging(con)
+    row = con.execute("SELECT value FROM pipeline_meta WHERE key = 'vendor_scope'").fetchone()
+    if not row:
+        raise ExportError("The match scope is not recorded. Run `crp match` again.")
+    return row[0]
+
+
 def build_load_set(
     con: duckdb.DuckDBPyConnection,
     agency_names: dict[str, str],
@@ -77,6 +87,7 @@ def build_load_set(
     missing = con.execute("SELECT count(*) FROM rows_final WHERE vendor_id IS NULL").fetchone()[0]
     if missing:
         raise ExportError(f"{missing} rows in rows_final have no vendor_id. Run `crp match` first.")
+    scope = vendor_scope(con)
     loaded_at = loaded_at or datetime.now(UTC)
     con.execute("CREATE OR REPLACE TEMP TABLE agency_names (agency_id VARCHAR, name VARCHAR)")
     if agency_names:
@@ -97,7 +108,8 @@ def build_load_set(
             FROM rows_final r LEFT JOIN fetched f ON f.sha256 = r.source_sha256
         )
         SELECT r.row_id, r.agency_id, a.name AS agency_name, r.payment_date, r.check_number,
-               r.vendor_id, r.vendor_name_raw, v.canonical_name AS vendor_canonical, r.amount,
+               r.vendor_id, ? AS vendor_scope, r.vendor_name_raw,
+               v.canonical_name AS vendor_canonical, r.amount,
                r.description, r.chosen_method, r.final_status,
                COALESCE(r.validation_flags, '') AS validation_flags,
                COALESCE(r.is_void, FALSE) AS is_void, r.source_sha256,
@@ -107,7 +119,7 @@ def build_load_set(
         LEFT JOIN vendors v ON v.vendor_id = r.vendor_id
         WHERE r.rn = 1
         """,
-        [loaded_at],
+        [scope, loaded_at],
     )
     return con.execute("SELECT count(*) FROM load_payments").fetchone()[0]
 

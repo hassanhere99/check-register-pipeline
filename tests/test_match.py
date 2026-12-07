@@ -206,3 +206,17 @@ def test_match_returns_block_numbers_per_scope(manifest):
     assert (s["blocks"], s["largest_key"], s["largest_size"], s["pairs_scored"]) == (
         1, "ACME", 2, 1,
     )  # fmt: skip
+
+
+def scope_of(manifest):
+    return manifest.con.execute(
+        "SELECT value FROM pipeline_meta WHERE key = 'vendor_scope'"
+    ).fetchall()
+
+
+def test_match_records_the_scope_it_used(manifest):
+    final(manifest, [("a1", "ACME PAVING")])
+    match_vendors(manifest.con)
+    assert scope_of(manifest) == [("agency",)]
+    match_vendors(manifest.con, scope="global")
+    assert scope_of(manifest) == [("global",)]  # replaced, not added
