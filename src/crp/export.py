@@ -26,6 +26,7 @@ PAYMENTS = [
     ("chosen_method", "STRING"),
     ("final_status", "STRING"),
     ("validation_flags", "STRING"),
+    ("is_void", "BOOL"),
     ("source_sha256", "STRING"),
     ("n_source_files", "INT64"),
     ("loaded_at", "TIMESTAMP"),
@@ -48,6 +49,7 @@ TABLES = {"payments": PAYMENTS, "vendors": VENDORS, "vendor_aliases": VENDOR_ALI
 # NUMERIC has 9 decimals in BigQuery, 2 decimals here, so DECIMAL(18, 2) loads without change.
 DUCKDB_TYPES = {
     "STRING": "VARCHAR",
+    "BOOL": "BOOLEAN",
     "DATE": "DATE",
     "NUMERIC": "DECIMAL(18, 2)",
     "INT64": "BIGINT",
@@ -97,7 +99,8 @@ def build_load_set(
         SELECT r.row_id, r.agency_id, a.name AS agency_name, r.payment_date, r.check_number,
                r.vendor_id, r.vendor_name_raw, v.canonical_name AS vendor_canonical, r.amount,
                r.description, r.chosen_method, r.final_status,
-               COALESCE(r.validation_flags, '') AS validation_flags, r.source_sha256,
+               COALESCE(r.validation_flags, '') AS validation_flags,
+               COALESCE(r.is_void, FALSE) AS is_void, r.source_sha256,
                r.n_source_files, ?::TIMESTAMPTZ AS loaded_at
         FROM ranked r
         LEFT JOIN agency_names a ON a.agency_id = r.agency_id

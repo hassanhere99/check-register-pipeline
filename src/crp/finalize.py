@@ -8,7 +8,7 @@ import duckdb
 
 from crp.models import make_row_id
 from crp.staging import Staging
-from crp.standardize import normalize_vendor
+from crp.standardize import has_void_token, normalize_vendor
 from crp.validate import Rules, check_total, failed_row_checks
 
 # Also the preference order: text is free and exact, ocr is local, llm costs money per page.
@@ -67,6 +67,15 @@ def _flags(d, cn, v, a, desc, rules: Rules, today: date) -> str:
     return failed_row_checks(row, rules, today)
 
 
+def _final_row(sha: str, method: str, status: str, row: tuple, rules: Rules, today: date) -> list:
+    rid, agency, d, check, vendor, amount, desc = row
+    return [
+        rid, agency, sha, d, check, vendor, normalize_vendor(vendor), amount, desc, method, status,
+        _flags(d, check, vendor, amount, desc, rules, today),
+        amount < 0 or has_void_token(vendor),
+    ]  # fmt: skip
+
+
 def finalize(
     con: duckdb.DuckDBPyConnection, rules: Rules | None = None
 ) -> dict[str, int | dict[str, list[int]]]:
@@ -113,24 +122,9 @@ def finalize(
             con.executemany(
                 "INSERT INTO rows_final (row_id, agency_id, source_sha256, payment_date, "
                 "check_number, vendor_name_raw, vendor_name_norm, amount, description, "
-                "chosen_method, final_status, validation_flags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                [
-                    [
-                        rid,
-                        ag,
-                        sha,
-                        d,
-                        cn,
-                        v,
-                        normalize_vendor(v),
-                        a,
-                        desc,
-                        method,
-                        status,
-                        _flags(d, cn, v, a, desc, rules, today),
-                    ]
-                    for method, (rid, ag, d, cn, v, a, desc) in picked
-                ],  # fmt: skip
+                "chosen_method, final_status, validation_flags, is_void) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [_final_row(sha, m, status, p, rules, today) for m, p in picked],
             )
             summary["rows"] += len(picked)
         con.execute("COMMIT")

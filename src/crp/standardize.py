@@ -10,6 +10,8 @@ LEGAL_SUFFIXES = (
     ("INC",), ("LLC",), ("L", "L", "C"), ("CO",), ("CORP",), ("CORPORATION",), ("COMPANY",),
     ("LTD",), ("LP",), ("LLP",), ("PC",), ("PLLC",),
 )  # fmt: skip
+# A register marks a voided check by printing VOID after the name. That is not part of the vendor.
+VOID_WORDS = ("VOID", "VOIDED")
 # Expanded anywhere in the name, as whole words.
 ABBREVIATIONS = {
     "SVCS": "SERVICES",
@@ -30,12 +32,21 @@ def _tokens(name: str) -> list[str]:
     return [ABBREVIATIONS.get(t, t) for t in s.split()]
 
 
-def normalize_vendor(name: str) -> str:
-    """Uppercase, no punctuation, "&" as AND, abbreviations expanded, legal suffix removed.
+def has_void_token(name: str) -> bool:
+    """True when the name ends with a standalone VOID or VOIDED ("BETA ELECTRIC (VOID)")."""
+    tokens = _tokens(name)
+    return bool(tokens) and tokens[-1] in VOID_WORDS
 
-    A name that is only a suffix ("LLC") keeps it, so no vendor ends up with an empty name.
+
+def normalize_vendor(name: str) -> str:
+    """Uppercase, no punctuation, "&" as AND, abbreviations expanded, VOID and legal suffix removed.
+
+    A trailing VOID or VOIDED comes off first, then the legal suffixes. A name that is only
+    a suffix ("LLC") or only VOID keeps it, so no vendor ends up with an empty name.
     """
     tokens = _tokens(name)
+    if len(tokens) > 1 and tokens[-1] in VOID_WORDS:
+        tokens = tokens[:-1]
     stripped = True
     while stripped:
         stripped = False

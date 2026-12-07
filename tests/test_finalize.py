@@ -269,3 +269,54 @@ def test_the_flags_follow_the_rules_given_to_finalize(manifest):
     validate_all(manifest.con)
     finalize(manifest.con, Rules(min_date=date(2025, 1, 1)))
     assert flags(manifest) == {"101": "date_plausible"}
+
+
+# ---- voids --------------------------------------------------------------------------------------
+
+
+def test_void_marker_comes_off_norm_but_not_raw_and_is_void_is_set(manifest):
+    stage_rows(
+        manifest,
+        "f1",
+        [
+            ("101", date(2024, 3, 1), "10.00", "BETA ELECTRIC"),
+            ("102", date(2024, 3, 1), "10.00", "BETA ELECTRIC VOID"),
+            ("103", date(2024, 3, 1), "-10.00", "BETA ELECTRIC"),
+            ("104", date(2024, 3, 1), "10.00", "GAMMA PAVING"),
+        ],
+    )
+    run(manifest)
+    got = manifest.con.execute(
+        "SELECT check_number, vendor_name_raw, vendor_name_norm, is_void FROM rows_final "
+        "ORDER BY check_number"
+    ).fetchall()
+    assert got == [
+        ("101", "BETA ELECTRIC", "BETA ELECTRIC", False),
+        ("102", "BETA ELECTRIC VOID", "BETA ELECTRIC", True),
+        ("103", "BETA ELECTRIC", "BETA ELECTRIC", True),
+        ("104", "GAMMA PAVING", "GAMMA PAVING", False),
+    ]
+
+
+def test_void_and_plain_name_become_one_vendor_and_is_void_reaches_the_parquet(manifest, tmp_path):
+    import duckdb
+
+    from crp.export import export_all
+    from crp.match import match_vendors
+
+    stage_rows(
+        manifest,
+        "f1",
+        [
+            ("101", date(2024, 3, 1), "10.00", "BETA ELECTRIC"),
+            ("102", date(2024, 3, 1), "10.00", "BETA ELECTRIC VOID"),
+        ],
+    )
+    run(manifest)
+    match_vendors(manifest.con)
+    assert manifest.con.execute("SELECT count(*) FROM vendors").fetchone() == (1,)
+    files = export_all(manifest.con, tmp_path / "out", {})
+    got = duckdb.sql(
+        f"SELECT check_number, is_void FROM '{files['payments'][0]}' ORDER BY 1"
+    ).fetchall()
+    assert got == [("101", False), ("102", True)]

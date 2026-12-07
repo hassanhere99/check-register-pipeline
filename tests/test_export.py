@@ -116,7 +116,7 @@ def test_parquet_files_have_the_declared_types(m, tmp_path):
         "payments": 1, "vendors": 1, "vendor_aliases": 1,
     }  # fmt: skip
     expected = {
-        "STRING": "VARCHAR", "DATE": "DATE", "NUMERIC": "DECIMAL(18,2)",
+        "STRING": "VARCHAR", "BOOL": "BOOLEAN", "DATE": "DATE", "NUMERIC": "DECIMAL(18,2)",
         "INT64": "BIGINT", "TIMESTAMP": "TIMESTAMP WITH TIME ZONE",
     }  # fmt: skip
     for name, columns in TABLES.items():

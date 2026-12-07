@@ -24,7 +24,7 @@ Each command only reads what the earlier ones wrote, so a stage can be re-run on
 
 ## What is loaded
 
-`payments` has one row per payment: `row_id`, `agency_id`, `agency_name`, `payment_date`, `check_number`, `vendor_id`, `vendor_name_raw`, `vendor_canonical`, `amount`, `description`, `chosen_method`, `final_status`, `validation_flags`, `source_sha256`, `n_source_files`, `loaded_at`. `validation_flags` lists the row checks a payment failed (`amount_nonzero`, `date_plausible`, `check_number_pattern`, `vendor_present`), comma-separated, and is empty when it passed all of them. Flagged rows are loaded, not dropped. `vendors` and `vendor_aliases` hold the vendor groups.
+`payments` has one row per payment: `row_id`, `agency_id`, `agency_name`, `payment_date`, `check_number`, `vendor_id`, `vendor_name_raw`, `vendor_canonical`, `amount`, `description`, `chosen_method`, `final_status`, `validation_flags`, `is_void`, `source_sha256`, `n_source_files`, `loaded_at`. `validation_flags` lists the row checks a payment failed (`amount_nonzero`, `date_plausible`, `check_number_pattern`, `vendor_present`), comma-separated, and is empty when it passed all of them. `is_void` is true when the amount is negative or the vendor name ended in VOID. Flagged and void rows are loaded, not dropped. `vendors` and `vendor_aliases` hold the vendor groups.
 
 ## Setup
 
