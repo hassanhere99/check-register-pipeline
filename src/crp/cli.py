@@ -175,14 +175,27 @@ def eval_(
 
 
 @app.command()
-def finalize() -> None:
-    """Choose one method per file and write its rows to rows_final. Rebuilt on every run."""
+def finalize(
+    tolerance: str = typer.Option("0.00", "--tolerance", help="Allowed gap to the printed total"),
+) -> None:
+    """Choose each page's rows from one method and write rows_final. Rebuilt on every run."""
+    try:
+        rules = Rules(total_tolerance=Decimal(tolerance))
+    except ArithmeticError:  # Decimal's InvalidOperation
+        typer.echo(f"Bad option: --tolerance {tolerance!r} is not a number", err=True)
+        raise typer.Exit(2) from None
     settings = get_settings(require_email=False)
     manifest = Manifest(settings.db_path)
     try:
-        s = finalize_rows(manifest.con)
+        s = finalize_rows(manifest.con, rules)
     finally:
         manifest.close()
+    for sha, pages in s["missing"].items():
+        typer.echo(
+            f"WARNING {sha[:12]}: no method read page(s) {', '.join(map(str, pages))}, "
+            "file is unverified",
+            err=True,
+        )
     typer.echo(
         f"files: verified={s['verified']} unverified={s['unverified']} no_rows={s['no_rows']}"
     )

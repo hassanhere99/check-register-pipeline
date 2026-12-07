@@ -55,21 +55,33 @@ def check_row(r: dict, rules: Rules, today: date) -> list[tuple[str, bool, str]]
     ]
 
 
+def check_total(
+    amounts: list[Decimal], printed_total: Decimal | None, rules: Rules
+) -> tuple[str, bool, str] | None:
+    """The row sum against the printed total. None when the register printed no total.
+
+    finalize.py calls this too, so both stages apply the same rule and the same tolerance.
+    """
+    if printed_total is None:
+        return None
+    total = sum(amounts, Decimal("0.00"))
+    diff = total - printed_total
+    return (
+        "sum_vs_printed_total",
+        abs(diff) <= rules.total_tolerance,
+        f"sum={total} printed={printed_total} diff={diff} ({len(amounts)} rows)",
+    )
+
+
 def check_file(
     rows: list[dict], printed_total: Decimal | None, complete: bool, rules: Rules
 ) -> list[tuple[str, bool, str]]:
     """rows are in extraction order. complete means every page of the file was read."""
     out = []
-    if printed_total is not None and complete:
-        total = sum((r["amount"] for r in rows), Decimal("0.00"))
-        diff = total - printed_total
-        out.append(
-            (
-                "sum_vs_printed_total",
-                abs(diff) <= rules.total_tolerance,
-                f"sum={total} printed={printed_total} diff={diff} ({len(rows)} rows)",
-            )
-        )
+    if complete:
+        total_check = check_total([r["amount"] for r in rows], printed_total, rules)
+        if total_check:
+            out.append(total_check)
 
     numbers = [int(r["check_number"]) for r in rows if r["check_number"].isdigit()]
     if len(numbers) >= rules.min_numeric_checks:

@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal
 
-from crp.finalize import choose_method, finalize
+from crp.finalize import finalize, pick_pages
 from crp.models import ExtractedRow
 from crp.staging import Staging
 from crp.validate import validate_all
@@ -9,18 +9,24 @@ from crp.validate import validate_all
 D = Decimal
 
 
-def stage(manifest, sha, method, vendors, total):
-    """One row per vendor, 10.00 each, check numbers 1.. so ids are distinct."""
+def stage(manifest, sha, method, vendors, total, *, page=1, pages=1, start=0, read=None):
+    """One row per vendor on one page, 10.00 each, check numbers 100+start.. so ids are distinct.
+
+    read lists the pages the method read (default: just `page`).
+    """
     rows = [
         ExtractedRow(
-            agency_id="a1", source_sha256=sha, page=1, payment_date=date(2024, 3, 1),
-            check_number=str(100 + i), vendor_name=v, amount=D("10.00"), extract_method=method,
+            agency_id="a1", source_sha256=sha, page=page, payment_date=date(2024, 3, 1),
+            check_number=str(100 + start + i), vendor_name=v, amount=D("10.00"),
+            extract_method=method,
         )
         for i, v in enumerate(vendors)
     ]  # fmt: skip
     Staging(manifest.con).replace_file(
-        sha, method, rows, [], pages=1, scanned_pages=0, printed_total=D(total) if total else None,
-        pages_extracted=1,
+        sha, method, rows, [], pages=pages, scanned_pages=0,
+        printed_total=D(total) if total else None,
+        pages_extracted=len(read) if read is not None else 1,
+        pages_read=[page] if read is None else read,
     )  # fmt: skip
 
 
@@ -40,30 +46,18 @@ def run(manifest):
 # ---- the rule on its own ----------------------------------------------------------------------
 
 
-def test_choose_prefers_a_passed_method_in_text_ocr_llm_order():
-    counts = {"text": 3, "ocr": 3, "llm": 3}
-    assert choose_method(counts, {"text": True, "ocr": True}) == ("text", "verified")
-    assert choose_method(counts, {"text": False, "ocr": True, "llm": True}) == ("ocr", "verified")
-    assert choose_method(counts, {"llm": True}) == ("llm", "verified")
+def test_pick_pages_takes_the_first_method_that_read_each_page():
+    read = {"text": {1, 3}, "ocr": {2, 3}, "llm": {1, 2, 3, 4}}
+    assert pick_pages(read, 4) == ({1: "text", 2: "ocr", 3: "text", 4: "llm"}, [])
 
 
-def test_choose_passed_beats_order():
-    assert choose_method({"text": 3, "llm": 3}, {"text": False, "llm": True}) == ("llm", "verified")
+def test_pick_pages_reports_pages_nobody_read():
+    chosen, missing = pick_pages({"text": {1}, "ocr": {3}}, 4)
+    assert chosen == {1: "text", 3: "ocr"} and missing == [2, 4]
 
 
-def test_choose_none_passed_takes_first_with_rows_as_unverified():
-    assert choose_method({"text": 2, "llm": 5}, {}) == ("text", "unverified")
-    assert choose_method({"text": 0, "ocr": 2, "llm": 5}, {}) == ("ocr", "unverified")
-    assert choose_method({"llm": 5}, {"llm": False}) == ("llm", "unverified")
-
-
-def test_choose_ignores_a_method_that_passed_with_no_rows():
-    assert choose_method({"text": 0, "ocr": 2}, {"text": True}) == ("ocr", "unverified")
-
-
-def test_choose_nothing_found():
-    assert choose_method({}, {}) is None
-    assert choose_method({"text": 0}, {"text": True}) is None
+def test_pick_pages_with_no_methods():
+    assert pick_pages({}, 2) == ({}, [1, 2])
 
 
 # ---- on the tables ----------------------------------------------------------------------------
@@ -141,3 +135,80 @@ def test_rerun_picks_up_a_changed_choice(manifest):
     stage(manifest, "f1", "text", ["A", "B"], "20.00")  # extraction was fixed and re-run
     run(manifest)
     assert [r[2] for r in final_rows(manifest, "f1")] == ["verified", "verified"]
+
+
+# ---- a file read by more than one method, page by page -----------------------------------------
+
+
+def mixed_file(manifest, sha="m1", total="30.00"):
+    """3 pages. Text read pages 1 and 2 (skipped the scan, page 3). OCR read only page 3."""
+    stage(manifest, sha, "text", ["A", "B"], total, page=1, pages=3, read=[1, 2])
+    stage(manifest, sha, "ocr", ["C"], total, page=3, pages=3, start=10, read=[3])
+
+
+def test_text_page_and_scanned_page_are_both_kept_and_verified(manifest):
+    mixed_file(manifest)
+    s = run(manifest)
+    assert final_rows(manifest, "m1") == [
+        ("A", "text", "verified"), ("B", "text", "verified"), ("C", "ocr", "verified"),
+    ]  # fmt: skip
+    assert (s["verified"], s["unverified"], s["rows"], s["missing"]) == (1, 0, 3, {})
+
+
+def test_mixed_file_is_unverified_when_the_combined_sum_is_off(manifest):
+    mixed_file(manifest, total="40.00")
+    s = run(manifest)
+    assert [r[2] for r in final_rows(manifest, "m1")] == ["unverified"] * 3
+    assert (s["verified"], s["unverified"], s["rows"]) == (0, 1, 3)
+
+
+def test_total_found_only_by_ocr_is_used_for_the_combined_rows(manifest):
+    stage(manifest, "m1", "text", ["A", "B"], None, page=1, pages=2, read=[1])
+    stage(manifest, "m1", "ocr", ["C"], "30.00", page=2, pages=2, start=10, read=[2])
+    run(manifest)
+    assert {r[2] for r in final_rows(manifest, "m1")} == {"verified"}
+
+
+def test_a_page_nobody_read_is_unverified_and_reported(manifest):
+    stage(manifest, "g1", "text", ["A", "B"], "20.00", page=1, pages=3, read=[1, 3])
+    s = run(manifest)  # rows sum to the total, but page 2 was never read
+    assert [r[2] for r in final_rows(manifest, "g1")] == ["unverified"] * 2
+    assert s["missing"] == {"g1": [2]} and s["unverified"] == 1
+
+
+def test_a_page_with_rows_counts_as_read_even_if_not_listed(manifest):
+    stage(manifest, "g1", "text", ["A"], "10.00", page=1, pages=1, read=[])
+    s = run(manifest)
+    assert s["verified"] == 1 and s["missing"] == {}
+
+
+def test_same_payment_on_a_text_page_and_a_scanned_page_gets_two_ids(manifest):
+    # Each method counts repeats on its own, so both rows start with the same plain id.
+    stage(manifest, "m1", "text", ["A"], "20.00", page=1, pages=2, read=[1])
+    stage(manifest, "m1", "ocr", ["A"], "20.00", page=2, pages=2, read=[2])
+    run(manifest)
+    ids = manifest.con.execute("SELECT row_id FROM rows_final").fetchall()
+    assert len(ids) == 2 and len(set(ids)) == 2
+
+
+def test_mixed_file_twice_is_the_same(manifest):
+    mixed_file(manifest)
+    first = run(manifest)
+    snap = manifest.con.execute("SELECT * FROM rows_final ORDER BY ALL").fetchall()
+    assert run(manifest) == first
+    assert manifest.con.execute("SELECT * FROM rows_final ORDER BY ALL").fetchall() == snap
+
+
+def test_a_full_text_file_that_matches_is_text_only_as_before(manifest):
+    stage(manifest, "f1", "text", ["A", "B"], "20.00")
+    stage(manifest, "f1", "llm", ["A", "B"], "20.00")
+    run(manifest)
+    assert {m for _, m, _ in final_rows(manifest, "f1")} == {"text"}
+
+
+def test_chosen_method_is_per_row(manifest):
+    mixed_file(manifest)
+    run(manifest)
+    assert manifest.con.execute(
+        "SELECT chosen_method, count(*) FROM rows_final GROUP BY ALL ORDER BY ALL"
+    ).fetchall() == [("ocr", 1), ("text", 2)]

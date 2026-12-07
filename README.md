@@ -12,7 +12,7 @@ A pipeline that turns the check registers (lists of payments) published by US lo
    - `uv run crp validate` flags rows and files that fail checks, including the printed total.
 4. Evaluate: `uv run crp eval` scores each method against `data/gold/gold_rows.csv` and writes a table and a mismatch list to `data/eval/`.
 5. Finalize and match:
-   - `uv run crp finalize` picks one method per file and writes `rows_final`.
+   - `uv run crp finalize` picks the rows for each page (text first, then OCR, then the LLM), checks the file against its printed total and writes `rows_final`.
    - `uv run crp match` groups vendor name variants into vendors.
    - `uv run crp agencies check` checks `agencies.csv` against the sources and the rows.
 6. Export and load:

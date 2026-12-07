@@ -58,6 +58,15 @@ SCHEMA = [
         PRIMARY KEY (source_sha256, row_id, extract_method)
     )
     """,
+    # Which pages each method really read (decision 37). A page with no rows is still listed.
+    """
+    CREATE TABLE IF NOT EXISTS file_pages (
+        source_sha256   VARCHAR NOT NULL,
+        extract_method  VARCHAR NOT NULL,
+        page            INTEGER NOT NULL,
+        PRIMARY KEY (source_sha256, extract_method, page)
+    )
+    """,
     # OCR only: how each page was rendered and how long tesseract took.
     """
     CREATE TABLE IF NOT EXISTS ocr_pages (
@@ -94,7 +103,7 @@ SCHEMA = [
         detail          VARCHAR NOT NULL
     )
     """,
-    # Stage 5. One row per payment per file, from the method chosen for that file (decision 37).
+    # Stage 5. One row per payment per file, from the method chosen for each page (decision 37).
     # Rebuilt by `crp finalize`. vendor_id is filled in by `crp match`.
     """
     CREATE TABLE IF NOT EXISTS rows_final (
@@ -181,6 +190,7 @@ class Staging:
         scanned_pages: int,
         printed_total: Decimal | None,
         pages_extracted: int | None = None,
+        pages_read: list[int] | None = None,
     ) -> None:
         """Swap in this file's output for one method. Running it twice gives the same tables.
 
@@ -190,6 +200,8 @@ class Staging:
         """
         if pages_extracted is None:
             pages_extracted = pages - scanned_pages
+        if pages_read is None:
+            pages_read = list(range(1, pages + 1)) if pages_extracted >= pages else []
         c = self.con
         c.execute("BEGIN")
         try:
@@ -199,6 +211,10 @@ class Staging:
             )
             c.execute(
                 "DELETE FROM file_rows WHERE source_sha256 = ? AND extract_method = ?",
+                [sha256, method],
+            )
+            c.execute(
+                "DELETE FROM file_pages WHERE source_sha256 = ? AND extract_method = ?",
                 [sha256, method],
             )
             c.execute(
@@ -219,6 +235,11 @@ class Staging:
                 c.executemany(
                     "INSERT INTO file_rows VALUES (?,?,?,?,?)",
                     [[sha256, r.row_id, method, r.page, i] for i, r in enumerate(rows)],
+                )
+            if pages_read:
+                c.executemany(
+                    "INSERT INTO file_pages VALUES (?,?,?)",
+                    [[sha256, method, p] for p in sorted(set(pages_read))],
                 )
             if rejects:
                 c.executemany(

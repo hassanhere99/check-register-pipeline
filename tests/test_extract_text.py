@@ -151,6 +151,16 @@ def test_run_stages_rows_and_sets_status(manifest, tmp_path):
     assert amount == D("125000.00")
 
 
+def test_pages_read_are_listed_by_number(manifest, tmp_path):
+    scanned = add_file(manifest, tmp_path, "scan.pdf", fx.SCANNED)
+    run_text(manifest)
+    got = manifest.con.execute(
+        "SELECT page FROM file_pages WHERE source_sha256 = ? AND extract_method = 'text'",
+        [scanned],
+    ).fetchall()
+    assert got == [(1,)]  # page 2 is the scan, text skipped it
+
+
 def test_printed_total_is_kept_per_file(manifest, tmp_path):
     sha = add_file(manifest, tmp_path, "v.pdf", fx.VOIDS)
     run_text(manifest)

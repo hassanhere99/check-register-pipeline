@@ -52,6 +52,7 @@ def run_text(manifest: Manifest, *, agency: str | None = None, force: bool = Fal
             f.sha256, METHOD, result.rows, result.rejects,
             pages=result.pages, scanned_pages=len(result.scanned_pages),
             printed_total=result.printed_total,
+            pages_read=[p for p in range(1, result.pages + 1) if p not in result.scanned_pages],
         )  # fmt: skip
         status = "partial" if result.scanned_pages else "done"
         manifest.set_extract_status(f.url, f.sha256, status)
@@ -96,6 +97,7 @@ def run_ocr(
             f.sha256, ocr.METHOD, result.rows, result.rejects,
             pages=result.pages, scanned_pages=len(result.scanned_pages),
             printed_total=result.printed_total, pages_extracted=len(result.ocr_pages),
+            pages_read=result.ocr_pages,
         )  # fmt: skip
         staging.replace_ocr_pages(f.sha256, result.page_stats)
         status = "done" if result.ocr_pages else "skipped"
@@ -134,6 +136,7 @@ def run_llm(
             pages=result.pages, scanned_pages=len(result.scanned_pages),
             printed_total=result.printed_total,
             pages_extracted=result.pages - len(result.failed_pages),
+            pages_read=[p for p in range(1, result.pages + 1) if p not in result.failed_pages],
         )  # fmt: skip
         staging.add_llm_calls(f.sha256, result.calls)
         status = "partial" if result.failed_pages else "done"
