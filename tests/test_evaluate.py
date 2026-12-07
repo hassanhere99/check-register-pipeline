@@ -82,11 +82,13 @@ def test_load_gold_bad_line_stops_with_line_number(tmp_path):
         ev.load_gold(p)
 
 
-def test_committed_gold_file_has_only_a_header():
+def test_committed_gold_file_has_the_right_header_and_every_row_parses():
+    # The user fills this file in, so nothing here depends on how many rows it has.
     from pathlib import Path
 
-    lines = Path("data/gold/gold_rows.csv").read_text().splitlines()
-    assert lines == [",".join(ev.GOLD_COLUMNS)]
+    path = Path("data/gold/gold_rows.csv")
+    assert path.read_text(encoding="utf-8").splitlines()[0] == ",".join(ev.GOLD_COLUMNS)
+    ev.load_gold(path)  # stops with the line number if a row is bad
 
 
 # ---- recall and precision ---------------------------------------------------------------------
