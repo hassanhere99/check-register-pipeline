@@ -125,3 +125,40 @@ def test_parquet_files_have_the_declared_types(m, tmp_path):
     row = duckdb.sql(f"SELECT amount, n_source_files, loaded_at FROM '{files['payments'][0]}'")
     amount, n, loaded_at = row.fetchall()[0]
     assert (amount, n, loaded_at) == (Decimal("1234.50"), 1, T0)
+
+
+def test_validation_flags_reach_the_parquet_file(m, tmp_path):
+    from datetime import date
+
+    from crp.finalize import finalize
+    from crp.models import ExtractedRow
+
+    def staged(check, d, amount):
+        return ExtractedRow(
+            agency_id="a1", source_sha256="f1", page=1, payment_date=d, check_number=check,
+            vendor_name="ACME", amount=Decimal(amount), extract_method="text",
+        )  # fmt: skip
+
+    rows = [
+        staged("101", date(2024, 3, 1), "10.00"),
+        staged("102", date(2999, 1, 1), "10.00"),
+        staged("103", date(2024, 3, 1), "0.00"),
+    ]
+    Staging(m.con).replace_file(
+        "f1", "text", rows, [], pages=1, scanned_pages=0, printed_total=None, pages_extracted=1
+    )
+    finalize(m.con)
+    m.con.execute("UPDATE rows_final SET vendor_id = 'v1'")
+    files = export_all(m.con, tmp_path / "out", {"a1": "Agency One"}, T0)
+    got = duckdb.sql(
+        f"SELECT check_number, validation_flags FROM '{files['payments'][0]}' ORDER BY 1"
+    ).fetchall()
+    assert got == [("101", ""), ("102", "date_plausible"), ("103", "amount_nonzero")]
+
+
+def test_a_row_with_no_flag_value_exports_an_empty_string(m):
+    add_file(m, "f1", T0)
+    add_row(m, "r1", "f1")
+    m.con.execute("UPDATE rows_final SET validation_flags = NULL")
+    build_load_set(m.con, {}, T0)
+    assert m.con.execute("SELECT validation_flags FROM load_payments").fetchall() == [("",)]

@@ -25,6 +25,7 @@ PAYMENTS = [
     ("description", "STRING"),
     ("chosen_method", "STRING"),
     ("final_status", "STRING"),
+    ("validation_flags", "STRING"),
     ("source_sha256", "STRING"),
     ("n_source_files", "INT64"),
     ("loaded_at", "TIMESTAMP"),
@@ -95,7 +96,8 @@ def build_load_set(
         )
         SELECT r.row_id, r.agency_id, a.name AS agency_name, r.payment_date, r.check_number,
                r.vendor_id, r.vendor_name_raw, v.canonical_name AS vendor_canonical, r.amount,
-               r.description, r.chosen_method, r.final_status, r.source_sha256,
+               r.description, r.chosen_method, r.final_status,
+               COALESCE(r.validation_flags, '') AS validation_flags, r.source_sha256,
                r.n_source_files, ?::TIMESTAMPTZ AS loaded_at
         FROM ranked r
         LEFT JOIN agency_names a ON a.agency_id = r.agency_id

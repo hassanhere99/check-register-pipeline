@@ -175,7 +175,9 @@ def seed(tmp_path):
         [datetime(2024, 1, 1, tzinfo=UTC)],
     )
     m.con.execute(
-        "INSERT INTO rows_final VALUES ('r1', 'a1', 'f1', '2024-03-01', '1', 'ACME', 'ACME', "
+        "INSERT INTO rows_final (row_id, agency_id, source_sha256, payment_date, check_number, "
+        "vendor_name_raw, vendor_name_norm, amount, description, chosen_method, final_status, "
+        "vendor_id) VALUES ('r1', 'a1', 'f1', '2024-03-01', '1', 'ACME', 'ACME', "
         "5.00, NULL, 'text', 'verified', 'v1')"
     )
     m.con.execute("INSERT INTO vendors VALUES ('v1', 'ACME', 'a1', 1, 1)")

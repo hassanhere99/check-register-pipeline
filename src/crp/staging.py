@@ -119,6 +119,7 @@ SCHEMA = [
         chosen_method   VARCHAR NOT NULL,
         final_status    VARCHAR NOT NULL,
         vendor_id       VARCHAR,
+        validation_flags VARCHAR DEFAULT '',
         PRIMARY KEY (source_sha256, row_id)
     )
     """,
@@ -152,6 +153,7 @@ SCHEMA = [
 MIGRATIONS = [
     "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS seq INTEGER DEFAULT 0",
     "ALTER TABLE file_extracts ADD COLUMN IF NOT EXISTS pages_extracted INTEGER",
+    "ALTER TABLE rows_final ADD COLUMN IF NOT EXISTS validation_flags VARCHAR DEFAULT ''",
 ]
 
 ROW_COLUMNS = (

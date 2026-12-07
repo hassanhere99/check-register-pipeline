@@ -55,6 +55,11 @@ def check_row(r: dict, rules: Rules, today: date) -> list[tuple[str, bool, str]]
     ]
 
 
+def failed_row_checks(r: dict, rules: Rules, today: date) -> str:
+    """Names of the failed row checks, comma-separated, "" if none. finalize.py stores this."""
+    return ",".join(name for name, ok, _ in check_row(r, rules, today) if not ok)
+
+
 def check_total(
     amounts: list[Decimal], printed_total: Decimal | None, rules: Rules
 ) -> tuple[str, bool, str] | None:

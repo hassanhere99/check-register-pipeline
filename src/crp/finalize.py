@@ -1,6 +1,7 @@
 """Choose each page's rows from one method and write them to rows_final (decision 37)."""
 
 from collections import defaultdict
+from datetime import date
 from decimal import Decimal
 
 import duckdb
@@ -8,7 +9,7 @@ import duckdb
 from crp.models import make_row_id
 from crp.staging import Staging
 from crp.standardize import normalize_vendor
-from crp.validate import Rules, check_total
+from crp.validate import Rules, check_total, failed_row_checks
 
 # Also the preference order: text is free and exact, ocr is local, llm costs money per page.
 METHOD_ORDER = ("text", "ocr", "llm")
@@ -55,15 +56,27 @@ def _rows_for(plan: dict[int, str], rows: dict[str, list[tuple]]) -> list[tuple[
     return out
 
 
+def _flags(d, cn, v, a, desc, rules: Rules, today: date) -> str:
+    row = {
+        "payment_date": d,
+        "check_number": cn,
+        "vendor_name": v,
+        "amount": a,
+        "description": desc,
+    }
+    return failed_row_checks(row, rules, today)
+
+
 def finalize(
     con: duckdb.DuckDBPyConnection, rules: Rules | None = None
 ) -> dict[str, int | dict[str, list[int]]]:
-    """Rebuild rows_final from scratch.
+    """Rebuild rows_final from scratch, with the row checks of crp validate as `validation_flags`.
 
     Returns file counts by final_status, "rows", and "missing": file sha -> pages no method read.
     """
     Staging(con)
     rules = rules or Rules()
+    today = date.today()
     extracts = defaultdict(dict)  # sha -> method -> (pages, printed_total)
     for sha, method, pages, total in con.execute(
         "SELECT source_sha256, extract_method, pages, printed_total FROM file_extracts"
@@ -100,11 +113,24 @@ def finalize(
             con.executemany(
                 "INSERT INTO rows_final (row_id, agency_id, source_sha256, payment_date, "
                 "check_number, vendor_name_raw, vendor_name_norm, amount, description, "
-                "chosen_method, final_status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "chosen_method, final_status, validation_flags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
-                    [rid, ag, sha, d, cn, v, normalize_vendor(v), a, desc, method, status]
+                    [
+                        rid,
+                        ag,
+                        sha,
+                        d,
+                        cn,
+                        v,
+                        normalize_vendor(v),
+                        a,
+                        desc,
+                        method,
+                        status,
+                        _flags(d, cn, v, a, desc, rules, today),
+                    ]
                     for method, (rid, ag, d, cn, v, a, desc) in picked
-                ],
+                ],  # fmt: skip
             )
             summary["rows"] += len(picked)
         con.execute("COMMIT")

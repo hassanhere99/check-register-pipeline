@@ -4,7 +4,7 @@ from decimal import Decimal
 from crp.finalize import finalize, pick_pages
 from crp.models import ExtractedRow
 from crp.staging import Staging
-from crp.validate import validate_all
+from crp.validate import Rules, validate_all
 
 D = Decimal
 
@@ -212,3 +212,60 @@ def test_chosen_method_is_per_row(manifest):
     assert manifest.con.execute(
         "SELECT chosen_method, count(*) FROM rows_final GROUP BY ALL ORDER BY ALL"
     ).fetchall() == [("ocr", 1), ("text", 2)]
+
+
+# ---- row flags ----------------------------------------------------------------------------------
+
+
+def stage_rows(manifest, sha, specs, total=None):
+    """specs: (check_number, payment_date, amount, vendor)."""
+    rows = [
+        ExtractedRow(
+            agency_id="a1", source_sha256=sha, page=1, payment_date=d, check_number=c,
+            vendor_name=v, amount=D(a), extract_method="text",
+        )
+        for c, d, a, v in specs
+    ]  # fmt: skip
+    Staging(manifest.con).replace_file(
+        sha, "text", rows, [], pages=1, scanned_pages=0, printed_total=total, pages_extracted=1
+    )
+
+
+def flags(manifest):
+    return dict(
+        manifest.con.execute("SELECT check_number, validation_flags FROM rows_final").fetchall()
+    )
+
+
+def test_future_date_and_zero_amount_are_flagged_but_kept(manifest):
+    stage_rows(
+        manifest,
+        "f1",
+        [
+            ("101", date(2024, 3, 1), "10.00", "ACME"),
+            ("102", date(2999, 1, 1), "10.00", "BETA"),
+            ("103", date(2024, 3, 1), "0.00", "GAMMA"),
+            ("104", date(2999, 1, 1), "0.00", "DELTA"),
+        ],
+    )
+    s = run(manifest)
+    assert s["rows"] == 4
+    assert flags(manifest) == {
+        "101": "",
+        "102": "date_plausible",
+        "103": "amount_nonzero",
+        "104": "amount_nonzero,date_plausible",
+    }
+
+
+def test_a_zero_amount_void_is_not_flagged(manifest):
+    stage_rows(manifest, "f1", [("101", date(2024, 3, 1), "0.00", "ACME VOID")])
+    run(manifest)
+    assert flags(manifest) == {"101": ""}
+
+
+def test_the_flags_follow_the_rules_given_to_finalize(manifest):
+    stage_rows(manifest, "f1", [("101", date(2024, 3, 1), "10.00", "ACME")])
+    validate_all(manifest.con)
+    finalize(manifest.con, Rules(min_date=date(2025, 1, 1)))
+    assert flags(manifest) == {"101": "date_plausible"}
