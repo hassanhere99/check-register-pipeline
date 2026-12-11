@@ -262,6 +262,7 @@ def gold_check(
     settings = get_settings(require_email=False)
     manifest = Manifest(settings.db_path)
     try:
+        Staging(manifest.con)  # makes sure the tables exist
         rows = ev.load_gold(gold, _known_shas(manifest))
         infos = ev.file_infos(manifest.con)
         lines, bad = goldmod.check_gold(manifest.con, rows, settings.raw_dir)
