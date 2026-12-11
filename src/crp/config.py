@@ -144,7 +144,9 @@ def get_settings(require_email: bool = True) -> Settings:
     email = os.environ.get("CONTACT_EMAIL", "")
     if require_email and (not email or email == "you@example.com"):
         # A crawler with no way to contact its owner is rude, so refuse to start.
-        raise SystemExit("Set CONTACT_EMAIL in .env (it goes into the User-Agent).")
+        raise SystemExit(
+            "Set CONTACT_EMAIL in .env or as an environment variable (it goes into the User-Agent)."
+        )
     provider = os.environ.get("LLM_PROVIDER", "").strip().lower() or "ollama"
     if provider not in PROVIDERS:
         raise SystemExit(f"LLM_PROVIDER must be one of {', '.join(PROVIDERS)}, got {provider!r}")
