@@ -44,7 +44,7 @@ def test_placeholder_in_dotenv_file_is_refused(tmp_path):
 LLM_VARS = (
     "LLM_PROVIDER LLM_MODEL LLM_BASE_URL LLM_API_KEY LLM_VISION LLM_MAX_TOKENS LLM_NUM_CTX "
     "LLM_IMAGE_DPI LLM_TIMEOUT_SECONDS LLM_PRICE_IN_PER_MTOK LLM_PRICE_OUT_PER_MTOK "
-    "ANTHROPIC_API_KEY OPENAI_API_KEY"
+    "ANTHROPIC_API_KEY OPENAI_API_KEY CRP_OLLAMA_URL"
 ).split()
 
 
@@ -133,7 +133,7 @@ def test_zero_price_is_allowed(llm_env):
     assert get_settings().llm_price_in_per_mtok == Decimal(0)
 
 
-_ENV_NAMES = ("CONTACT_EMAIL", "LLM_PROVIDER", "LLM_MODEL")
+_ENV_NAMES = ("CONTACT_EMAIL", "LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL")
 
 
 def _read_env(monkeypatch, tmp_path, text):
@@ -199,3 +199,49 @@ def test_a_bad_threshold_is_refused(monkeypatch):
     monkeypatch.setenv("MERGE_AT", "high")
     with pytest.raises(SystemExit, match="MERGE_AT"):
         get_settings()
+
+
+# ---- CRP_OLLAMA_URL: the ollama default address, for Docker --------------------------------
+
+
+def test_ollama_with_blank_base_url_uses_crp_ollama_url(llm_env):
+    llm_env.setenv("CRP_OLLAMA_URL", "http://host.docker.internal:11434")
+    llm_env.setenv("LLM_BASE_URL", "")
+    assert get_settings().llm_base_url == "http://host.docker.internal:11434"
+
+
+def test_ollama_without_crp_ollama_url_is_localhost(llm_env):
+    llm_env.setenv("CRP_OLLAMA_URL", "  ")
+    assert get_settings().llm_base_url == "http://localhost:11434"
+
+
+def test_dotenv_provider_openai_ignores_crp_ollama_url(monkeypatch, tmp_path):
+    monkeypatch.setenv("CRP_OLLAMA_URL", "http://host.docker.internal:11434")
+    s = _read_env(monkeypatch, tmp_path, "LLM_PROVIDER=openai\nLLM_BASE_URL=\n")
+    assert (s.llm_provider, s.llm_base_url) == ("openai", "https://api.openai.com/v1")
+
+
+def test_dotenv_provider_anthropic_ignores_crp_ollama_url(monkeypatch, tmp_path):
+    monkeypatch.setenv("CRP_OLLAMA_URL", "http://host.docker.internal:11434")
+    s = _read_env(monkeypatch, tmp_path, "LLM_PROVIDER=anthropic\n")
+    assert (s.llm_provider, s.llm_base_url) == ("anthropic", "")
+
+
+def test_dotenv_ollama_with_blank_base_url_uses_crp_ollama_url(monkeypatch, tmp_path):
+    monkeypatch.setenv("CRP_OLLAMA_URL", "http://host.docker.internal:11434")
+    s = _read_env(monkeypatch, tmp_path, "LLM_PROVIDER=ollama\nLLM_BASE_URL=\n")
+    assert s.llm_base_url == "http://host.docker.internal:11434"
+
+
+def test_explicit_base_url_always_wins(llm_env, monkeypatch, tmp_path):
+    llm_env.setenv("CRP_OLLAMA_URL", "http://host.docker.internal:11434")
+    llm_env.setenv("LLM_BASE_URL", "http://gpu-box:11434")
+    assert get_settings().llm_base_url == "http://gpu-box:11434"
+    llm_env.setenv("LLM_PROVIDER", "openai")
+    assert get_settings().llm_base_url == "http://gpu-box:11434"
+
+
+def test_dotenv_base_url_beats_crp_ollama_url(monkeypatch, tmp_path):
+    monkeypatch.setenv("CRP_OLLAMA_URL", "http://host.docker.internal:11434")
+    s = _read_env(monkeypatch, tmp_path, "LLM_BASE_URL=http://gpu-box:11434\n")
+    assert s.llm_base_url == "http://gpu-box:11434"

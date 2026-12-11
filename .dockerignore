@@ -1,12 +1,16 @@
 .git
 .venv
-data/
 .env
-__pycache__
-*.pyc
+**/__pycache__
+**/*.pyc
 .pytest_cache
 .ruff_cache
-*.duckdb
-*.duckdb.wal
 .DS_Store
 .pr/
+# data/ holds PDFs and databases: only the committed gold files go into the build context
+# (the test stage reads them). Later patterns override earlier ones.
+data/*
+!data/gold
+data/gold/draft_*
+**/*.duckdb
+**/*.duckdb.wal

@@ -34,6 +34,10 @@ RUN --mount=type=cache,target=/tmp/.cache/uv,uid=1000 \
     uv sync --frozen --all-extras --no-install-project
 COPY --chown=crp src ./src
 COPY --chown=crp tests ./tests
+# Committed files the tests read from the repository (same relative paths; see .dockerignore).
+COPY --chown=crp data/gold ./data/gold
+COPY --chown=crp sql ./sql
+COPY --chown=crp sources.csv agencies.csv payee_kinds.csv ./
 RUN --mount=type=cache,target=/tmp/.cache/uv,uid=1000 uv sync --frozen --all-extras
 CMD ["sh", "-c", "ruff check . && pytest -q"]
 
@@ -44,7 +48,6 @@ RUN --mount=type=cache,target=/tmp/.cache/uv,uid=1000 \
     uv sync --frozen --all-extras --no-dev --no-install-project
 COPY --chown=crp src ./src
 RUN --mount=type=cache,target=/tmp/.cache/uv,uid=1000 uv sync --frozen --all-extras --no-dev
-COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/crp-entrypoint
 WORKDIR /app/work
-ENTRYPOINT ["crp-entrypoint"]
+ENTRYPOINT ["crp"]
 CMD ["--help"]

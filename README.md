@@ -35,8 +35,9 @@ docker compose run --rm test                # ruff + pytest inside the image, no
   `LLM_MODEL=llama3.2:3b` in `.env`. Inside the container `localhost` is the container itself, so
   with the ollama provider and no `LLM_BASE_URL` in `.env` the container uses
   `http://host.docker.internal:11434` (Docker Desktop provides that name; compose adds it on
-  Linux). Set `LLM_BASE_URL` in `.env`, or `CRP_OLLAMA_URL` in the shell, for another address.
-  Other providers are not changed: `anthropic` and `openai` need no address.
+  Linux). Set `LLM_BASE_URL` in `.env` for another address, or `CRP_OLLAMA_URL` (shell or `.env`)
+  to move only that default. `LLM_PROVIDER` is read from `.env` as usual; `anthropic` and
+  `openai` never use `CRP_OLLAMA_URL`.
 - File ownership: on Docker Desktop for Mac nothing to do. On Linux the container runs as user
   1000 by default; run `export CRP_UID=$(id -u) CRP_GID=$(id -g)` first if yours differs, so
   `./data` is not written by the wrong user.

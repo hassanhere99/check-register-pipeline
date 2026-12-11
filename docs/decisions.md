@@ -715,7 +715,7 @@ Options considered:
 - `network_mode: host`: does not work on Docker Desktop for Mac, where the container sits in a VM.
 - The container uses `http://host.docker.internal:11434`, with `extra_hosts: host.docker.internal:host-gateway` for Linux.
 
-Chosen: the third. Real environment variables beat `.env` (`load_env` uses `setdefault`), so a fixed default in compose would override a `LLM_BASE_URL` in `.env` and would break the `anthropic` and `openai` providers. The default is therefore applied by `docker/entrypoint.sh`, only when the provider is `ollama` and `LLM_BASE_URL` is empty; compose passes both variables through from the shell or from `.env` and the entrypoint treats empty as unset.
+Chosen: the third. Real environment variables beat `.env` (`load_env` uses `setdefault`), so a fixed `LLM_BASE_URL` or `LLM_PROVIDER` in compose or in an entrypoint would override the `.env` and send `anthropic` and `openai` requests to the Ollama address. The default therefore lives in `src/crp/config.py`, after the provider is resolved from env and `.env` together: the ollama default base URL is `CRP_OLLAMA_URL`, else `http://localhost:11434`, and it is used only when the provider is `ollama` and `LLM_BASE_URL` is blank. Compose sets only `CRP_OLLAMA_URL` (default `http://host.docker.internal:11434`); there is no entrypoint script, the image runs `crp` directly.
 
 ### 78. `crp gold check` fails loudly without `pdftotext`
 

@@ -16,11 +16,10 @@ services:
       target: runtime
     image: check-register-pipeline:latest
     working_dir: /app/work
-    # Empty = not set (see docker/entrypoint.sh). With the ollama provider and no LLM_BASE_URL
-    # in .env, the entrypoint uses CRP_OLLAMA_URL, default http://host.docker.internal:11434.
+    # Ollama runs on the host, so inside the container its default address is the host's. Only
+    # the ollama provider reads CRP_OLLAMA_URL, and only when LLM_BASE_URL is blank (src/crp/config.py);
+    # LLM_PROVIDER and LLM_BASE_URL are left to the mounted .env.
     environment:
-      LLM_PROVIDER: ${LLM_PROVIDER:-}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
       CRP_OLLAMA_URL: ${CRP_OLLAMA_URL:-http://host.docker.internal:11434}
     volumes:
       - ./data:/app/work/data
