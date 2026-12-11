@@ -8,3 +8,5 @@ data/raw/
 data/*.duckdb
 data/*.duckdb.wal
 .pr/
+data/eval/
+data/gold/draft_*.csv

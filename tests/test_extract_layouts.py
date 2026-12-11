@@ -566,3 +566,88 @@ def test_extract_settings_work_without_env_file_or_email(tmp_path, monkeypatch):
     assert get_settings(require_email=False).contact_email == ""
     with pytest.raises(SystemExit):
         get_settings()
+
+
+# ---- letter-spaced text ("T C S D U") ---------------------------------------------------------
+
+
+def _words(spec, size=8.0):
+    """(text, x0, x1) triples to the (Word, size) pairs join_letter_spaced takes."""
+    from crp.extract.layouts import Word
+
+    return [(Word(t, x0, x1), size) for t, x0, x1 in spec]
+
+
+def _letters(text, x, step, width=4.0):
+    return [(ch, x + i * step, x + i * step + width) for i, ch in enumerate(text)]
+
+
+def test_letter_spaced_vendor_is_one_word_on_the_real_potter_page():
+    r = real("potter_p3.pdf")
+    checks = {"192292", "192293", "192294", "192295", "192296"}
+    tcsdu = [x for x in r.rows if x.check_number in checks]
+    assert [x.vendor_name for x in tcsdu] == ["TCSDU"] * 5
+    assert not any("T C S" in x.vendor_name for x in r.rows)
+    assert len(r.rows) == 27 and not r.rejects
+
+
+def test_join_letter_spaced_joins_a_tight_even_run():
+    from crp.extract.text_pdf import join_letter_spaced
+
+    words = _words(_letters("TCSDU", 138.0, 5.9))
+    assert [w.text for w in join_letter_spaced(words)] == ["TCSDU"]
+    assert join_letter_spaced(words)[0].x0 == 138.0
+
+
+def test_join_letter_spaced_leaves_real_words_alone():
+    from crp.extract.text_pdf import join_letter_spaced
+
+    cases = {
+        "A B C SUPPLY": [*_letters("A", 100, 0), *_letters("B", 106, 0), *_letters("C", 112, 0),
+                         ("SUPPLY", 120, 160)],  # fmt: skip
+        "J K SMITH": [*_letters("J", 100, 0), *_letters("K", 106, 0), ("SMITH", 114, 140)],
+        "ONE": [("ONE", 100, 120)],
+    }
+    for text, spec in cases.items():
+        assert [w.text for w in join_letter_spaced(_words(spec))] == [w[0] for w in spec], text
+
+
+def test_join_letter_spaced_needs_narrow_even_gaps_and_letters():
+    from crp.extract.text_pdf import join_letter_spaced
+
+    wide = _words([*_letters("T", 100, 0), *_letters("C", 130, 0), *_letters("S", 160, 0),
+                   *_letters("D", 190, 0)])  # fmt: skip
+    assert len(join_letter_spaced(wide)) == 4  # gaps of 26 pt are word gaps
+    uneven = _words([*_letters("T", 100, 0), *_letters("C", 106, 0), *_letters("S", 112, 0),
+                     *_letters("D", 120, 0)])  # fmt: skip
+    assert len(join_letter_spaced(uneven)) == 4  # one gap 4 pt, the others 2 pt
+    digits = _words([*_letters("1", 100, 0), *_letters("2", 106, 0), *_letters("3", 112, 0),
+                     *_letters("4", 118, 0)])  # fmt: skip
+    assert len(join_letter_spaced(digits)) == 4
+    mixed = _words(_letters("TCSD", 100, 6)) + _words([("PAYROLL", 200, 240)])
+    assert [w.text for w in join_letter_spaced(mixed)] == ["TCSD", "PAYROLL"]
+
+
+def test_letter_spaced_text_in_a_synthetic_pdf(tmp_path):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    from crp.extract.text_pdf import page_lines
+
+    path = tmp_path / "ls.pdf"
+    c = canvas.Canvas(str(path), pagesize=A4)
+    c.setFont("Helvetica", 8)
+    y = A4[1] - 100
+    for i, ch in enumerate("TCSDU"):  # one glyph at a time, 6 pt apart: letter spacing
+        c.drawString(100 + i * 6, y, ch)
+    c.drawString(300, y, "PAYROLL")
+    y -= 20
+    for text, x in (("A", 100), ("B", 112), ("C", 124), ("SUPPLY", 142)):  # word gaps
+        c.drawString(x, y, text)
+    c.save()
+    import pdfplumber
+
+    with pdfplumber.open(path) as pdf:
+        lines = page_lines(pdf.pages[0])
+    assert [w.text for w in lines[0].words] == ["TCSDU", "PAYROLL"]
+    assert [w.text for w in lines[1].words] == ["A", "B", "C", "SUPPLY"]
