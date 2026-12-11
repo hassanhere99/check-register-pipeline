@@ -367,19 +367,67 @@ def parse_profile_page(
 # ---- reading the file -----------------------------------------------------------------------
 
 
+LETTER_RUN_MIN = 4  # single letters in a row before they count as one letter-spaced word
+LETTER_GAP_MAX_EM = 0.3  # a gap between letters at most this many font sizes wide
+LETTER_GAP_SPREAD_EM = 0.1  # and all gaps of the run equal within this many font sizes
+
+
+def _letter_run(words: list[tuple[Word, float]], start: int) -> int:
+    """End (exclusive) of the run of tightly, evenly spaced single letters starting at start,
+    or start itself when there is no such run."""
+    size = words[start][1]
+    gaps: list[float] = []
+    end = start
+    while end < len(words):
+        w, s = words[end]
+        if len(w.text) != 1 or not w.text.isalpha() or abs(s - size) >= 0.5:
+            break
+        if end > start:
+            gap = w.x0 - words[end - 1][0].x1
+            if gap > LETTER_GAP_MAX_EM * size:
+                break
+            gaps.append(gap)
+        end += 1
+    if end - start >= LETTER_RUN_MIN and max(gaps) - min(gaps) <= LETTER_GAP_SPREAD_EM * size:
+        return end
+    return start
+
+
+def join_letter_spaced(words: list[tuple[Word, float]]) -> list[Word]:
+    """Join a run of single letters set tightly and evenly apart ("T C S D U" to "TCSDU").
+
+    Position rule, not a text rule: at least LETTER_RUN_MIN consecutive one-letter words whose
+    gaps are all narrow (at most 0.3 em) and equal to each other (within 0.1 em). Shorter runs
+    ("J K SMITH", "A B C SUPPLY") and runs with one wide gap are separate words and stay apart.
+    Each word comes with its font size in points.
+    """
+    out: list[Word] = []
+    i = 0
+    while i < len(words):
+        end = _letter_run(words, i)
+        if end > i:
+            out.append(
+                Word("".join(w.text for w, _ in words[i:end]), words[i][0].x0, words[end - 1][0].x1)
+            )
+            i = end
+        else:
+            out.append(words[i][0])
+            i += 1
+    return out
+
+
 def page_lines(page) -> list[Line]:
     """Words of one page grouped into lines, top to bottom, hyphen look-alikes made '-'."""
-    words = page.extract_words(x_tolerance=3, y_tolerance=3)
+    words = page.extract_words(x_tolerance=3, y_tolerance=3, extra_attrs=["size"])
     words.sort(key=lambda w: (w["top"], w["x0"]))
-    lines: list[tuple[float, list[Word]]] = []
+    lines: list[tuple[float, list[tuple[Word, float]]]] = []
     for w in words:
-        item = Word(w["text"].translate(HYPHENS), w["x0"], w["x1"])
+        item = (Word(w["text"].translate(HYPHENS), w["x0"], w["x1"]), float(w["size"]))
         if lines and abs(w["top"] - lines[-1][0]) <= LINE_TOLERANCE:
             lines[-1][1].append(item)
         else:
             lines.append((w["top"], [item]))
-    out = [Line(sorted(ws, key=lambda x: x.x0)) for _, ws in lines]
-    return out
+    return [Line(join_letter_spaced(sorted(ws, key=lambda x: x[0].x0))) for _, ws in lines]
 
 
 def _normalised(lines: list[Line]) -> str:
