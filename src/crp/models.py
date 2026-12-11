@@ -13,7 +13,7 @@ def make_row_id(
 ) -> str:
     """Content-based id, so the same payment found in two files gets the same id.
 
-    The "|" keeps ("ab", "c") and ("a", "bc") apart. occurrence is explained in decision 18.
+    The "|" keeps ("ab", "c") and ("a", "bc") apart. occurrence is explained in decision 23.
     """
     parts = [agency_id, check_number, payment_date.isoformat(), f"{amount:.2f}"]
     if occurrence > 1:

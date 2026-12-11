@@ -188,7 +188,7 @@ def extract_pdf(path: Path, agency_id: str, sha256: str) -> FileResult:
                     extract_method=METHOD, wrap_lines=d.wrap_lines,
                 )  # fmt: skip
                 n = seen[row.row_id] = seen.get(row.row_id, 0) + 1
-                if n > 1:  # same key again inside one file: a second payment, see decision 18
+                if n > 1:  # same key again inside one file: a second payment, see decision 23
                     row.row_id = make_row_id(
                         agency_id, d.check_number, d.payment_date, d.amount, occurrence=n
                     )
