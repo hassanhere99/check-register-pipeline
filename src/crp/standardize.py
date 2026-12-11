@@ -10,6 +10,9 @@ LEGAL_SUFFIXES = (
     ("INC",), ("LLC",), ("L", "L", "C"), ("CO",), ("CORP",), ("CORPORATION",), ("COMPANY",),
     ("LTD",), ("LP",), ("LLP",), ("PC",), ("PLLC",), ("NA",),  # NA: "WELLS FARGO BANK, N.A."
 )  # fmt: skip
+# Also dropped only from the end: a register can print "BETA ELECTRIC VOID" on the reversal line
+# of a payment to "BETA ELECTRIC", and the two must be one vendor (decision 74).
+VOID_MARKERS = (("VOID",), ("VOIDED",))
 # Expanded anywhere in the name, as whole words.
 ABBREVIATIONS = {
     "SVCS": "SERVICES",
@@ -39,9 +42,10 @@ def _tokens(name: str, expand: bool = True) -> list[str]:
 
 
 def normalize_vendor(name: str, flags: str | None = None) -> str:
-    """Uppercase, no punctuation, "&" as AND, abbreviations expanded, legal suffix removed.
+    """Uppercase, no punctuation, "&" as AND, abbreviations expanded, legal suffix and a trailing
+    VOID or VOIDED removed.
 
-    A name that is only a suffix ("LLC") keeps it, so no vendor ends up with an empty name.
+    A name that is only a suffix or marker ("LLC") keeps it, so no vendor has an empty name.
     A name the register cut short (flag vendor_truncated) gets only the punctuation and case
     steps. Its last word is a fragment: "TEXAS ASSOCIATION OF CO" ends in the start of
     "COUNTIES", not in the suffix CO, and "TEXAS DEPT OF STATE HEA" must not grow when DEPT is
@@ -53,7 +57,7 @@ def normalize_vendor(name: str, flags: str | None = None) -> str:
     stripped = True
     while stripped:
         stripped = False
-        for suffix in LEGAL_SUFFIXES:
+        for suffix in LEGAL_SUFFIXES + VOID_MARKERS:
             n = len(suffix)
             if len(tokens) > n and tuple(tokens[-n:]) == suffix:
                 tokens = tokens[:-n]

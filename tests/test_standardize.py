@@ -21,6 +21,9 @@ from crp.standardize import normalize_vendor
         ("Dell Marketing L.P.", "DELL MARKETING"),
         ("Jones Law PLLC", "JONES LAW"),
         ("Foo-Bar/Baz", "FOO BAR BAZ"),
+        ("BETA ELECTRIC VOID", "BETA ELECTRIC"),
+        ("Beta Electric, Inc. (Voided)", "BETA ELECTRIC"),
+        ("BETA ELECTRIC VOID INC", "BETA ELECTRIC"),
     ],
 )
 def test_normalize(raw, expected):
@@ -66,3 +69,12 @@ def test_other_flags_do_not_count_as_cut():
     assert normalize_vendor("ACME INC", "fiduciary_star") == "ACME"
     assert normalize_vendor("ACME INC", "") == "ACME"
     assert normalize_vendor("ACME INC", None) == "ACME"
+
+
+def test_void_is_dropped_only_from_the_end_and_never_leaves_nothing():
+    assert normalize_vendor("VOID") == "VOID"
+    assert normalize_vendor("VOID ACME") == "VOID ACME"
+    assert normalize_vendor("AVOIDANCE SERVICES") == "AVOIDANCE SERVICES"
+    assert normalize_vendor("TEXAS ASSOCIATION OF VOID", "vendor_truncated") == (
+        "TEXAS ASSOCIATION OF VOID"
+    )
