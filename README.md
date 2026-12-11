@@ -14,8 +14,15 @@ uv run ruff check .
 ```
 
 The crawler saves files under `data/raw/<agency_id>/<sha256>.<ext>` and records them in
-`data/state.duckdb` (table `files`). Running it twice downloads nothing new. Design choices are
-in `docs/decisions.md`.
+`data/state.duckdb` (table `files`). On a second run each known file is revalidated with its
+ETag / Last-Modified, so an unchanged file comes back as a 304 or as bytes already in the manifest
+and nothing new is stored. Index pages are fetched in full every run. Design choices are in
+`docs/decisions.md`.
+
+The summary line ends with counters: `skipped` (robots.txt disallows it, or the file is not the
+type its link said), `robots_unreadable` (robots.txt could not be read, so that host was not
+crawled this run), `failed` (errors after retries) and `offhost_links`. Only `failed` makes the
+command exit with code 1.
 
 `sources.csv` lists the pages to crawl. Rows with `verified=no` were found by search and have not
 been fetched by a human yet. Check them before relying on them.
