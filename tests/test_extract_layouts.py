@@ -450,14 +450,14 @@ def test_a_database_error_in_one_file_marks_it_failed_and_the_run_continues(
 def test_rows_and_status_commit_together(manifest, tmp_path, monkeypatch):
     add_pdf(manifest, fx.write_pdf(tmp_path / "1.pdf", fx.CLEAN), "s1", "http://x/1.pdf")
 
-    real_set = Manifest.set_extract_status
+    real_set = Manifest.set_status
 
-    def set_status(self, url, sha256, st, reason=None):
+    def set_status(self, url, sha256, column, st, reason=None):
         if st == "done":
             raise RuntimeError("status update failed")
-        return real_set(self, url, sha256, st, reason)
+        return real_set(self, url, sha256, column, st, reason)
 
-    monkeypatch.setattr(Manifest, "set_extract_status", set_status)
+    monkeypatch.setattr(Manifest, "set_status", set_status)
     assert run_text(manifest).failed == 1
     assert count(manifest, "rows_extracted") == 0  # rolled back with the status
     assert status(manifest, "s1")[0] == "failed"

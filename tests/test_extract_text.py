@@ -241,7 +241,7 @@ def test_cli_extract(tmp_path, monkeypatch):
     out = CliRunner().invoke(app, ["extract", "--method", "text"])
     assert out.exit_code == 0
     assert "files=1" in out.output and "rows=5" in out.output
-    assert CliRunner().invoke(app, ["extract", "--method", "ocr"]).exit_code == 2
+    assert CliRunner().invoke(app, ["extract", "--method", "magic"]).exit_code == 2
 
 
 # ---- date forms, check ids, wrap cap (text only, no PDF needed) ------------------------------

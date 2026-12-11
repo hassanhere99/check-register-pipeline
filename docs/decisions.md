@@ -101,7 +101,7 @@ Options considered:
 - Default to a placeholder email: the crawler would send a User-Agent nobody can answer.
 - Read .env ourselves and exit if CONTACT_EMAIL is missing or still the example value.
 
-Chosen: the last one. Real environment variables take precedence over .env.
+Chosen: the last one. Real environment variables take precedence over .env. The reader strips an unquoted value's trailing ` # comment` (a `#` with no space before it stays), takes the text inside matching single or double quotes (ignoring anything after the closing quote), and accepts an optional `export ` prefix.
 
 ### 12. Cross-host file links need an explicit allowlist (`file_hosts` in sources.csv)
 
@@ -331,3 +331,68 @@ Options considered:
 - `--force` redoes every file, `--retry-failed` redoes only files whose status is `failed` or `suspect`, and giving both is an error.
 
 Chosen: the third. `done`, `partial`, `skipped` and `duplicate` files are left alone by `--retry-failed`. A file redone with either flag swaps its own rows and links only (decision 24), so redoing one file never removes a payment that another file also contains. `--agency` combines with both.
+
+## PR 3: OCR, LLM extraction, validation
+
+### 37. OCR text goes through the layout profiles, from tesseract word boxes at 300 dpi
+
+Options considered:
+- Tesseract's plain text (`image_to_string`) into the generic line parser (the first version of this PR): it works on a clean synthetic scan, but gave 0 rows on the real Potter and Cass pages, where the columns are far apart and the generic parser needs a date at the start of a line and exactly one amount.
+- A second set of OCR-specific rules: two parsers to keep in step, and a difference between the methods would be a difference in rules.
+- Tesseract's word boxes (`image_to_data`, `--psm 6`, words with confidence 0 or more, positions converted from pixels to points) grouped into the same `Line` objects pdfplumber gives, then the text method's own code: header detection, layout profile, column split, money and date rules (decisions 20, 29, 34).
+
+Chosen: the third, rendered at 300 dpi (`--dpi` changes it). Words are grouped by the line numbers tesseract assigns (so a crooked scan still gives whole lines), and groups on the same row (within 2.5 points, not overlapping) are joined. The page is read whole-file (every page), not only scanned pages, so the two methods can be compared; `crp extract --method ocr` takes the files whose text status is `partial`, `suspect` or `failed` (never `skipped` or `duplicate`), and `--force` takes all of them. Status goes in `files.ocr_status` / `ocr_reason`, decided by the same gate as text (decision 32). Seconds per page are kept in `ocr_pages`. On the real files (read-only copy): the Potter register, 28 pages, 926 rows, 925 agree with the text method on (check number, date, amount), 2.3 s per page, status `done`; the Cass Claims List of 08.2026, 32 pages, 631 rows, 629 agree (OCR read 77.45 as 717.45 twice), 1.7 s per page, `suspect` because the sum is off, which is the gate doing its job. These are rendered vector pages, not true scans, so a real scan (skew, noise, stamps) will be worse. `pdf2image` and `pytesseract` are the optional `ocr` extra and are imported only when OCR runs.
+
+### 38. The LLM provider is chosen in `.env` (anthropic, ollama or openai); the Anthropic SDK is an optional extra
+
+Options considered:
+- Anthropic only, with the SDK a required dependency (the first version): ties the project to one paid vendor, and a free local model cannot be tried.
+- Anything through one OpenAI-style endpoint: Ollama and many servers speak it, but Anthropic does not, and forced tool calls differ.
+- A small provider interface (`complete(system, page, schema)` returning parsed JSON, token counts and a truncated flag) with three implementations: Ollama's native `/api/chat` with the JSON schema as `format`, the OpenAI chat API with a `json_schema` response format, and Anthropic's Messages API with a forced tool call. Everything else (prompting, validation, retries, staging) is shared.
+
+Chosen: the third. `LLM_PROVIDER` is `anthropic`, `ollama` or `openai` (default `ollama`), `LLM_MODEL` is required only when running `--method llm`, `LLM_BASE_URL` has defaults for Ollama and OpenAI, the key comes from `LLM_API_KEY` or the provider's own `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`, and `LLM_VISION` says whether the model can read images (default true for anthropic and openai, false for ollama). Ollama and OpenAI use `httpx`, already a dependency; `anthropic` is the optional `anthropic` extra, imported only by that provider, with an error naming the extra when it is missing. Each provider maps 429, 5xx, timeouts and dropped connections to one `RetryableError` (a numeric `Retry-After` is kept, up to 60 seconds, as in decision 14); anything else (a bad key or model) is not retried. The shared layer tries each call 3 times. No real model was called while writing this PR: the providers are tested against recorded request and response shapes.
+
+### 39. What the model is given, what it must return, and what we check
+
+Options considered:
+- Send the whole page, trust the reply (the first version asked for a page total too): a model can invent a row, copy a wrong number, or write a total that makes the sum check pass.
+- Send images always: costs more, and small local models cannot read them.
+- Send the page as text lines, an image only when the page has no text and the model can read images; ask for rows only; check every row ourselves.
+
+Chosen: the third. A page with a text layer is sent as the text method's own word-position lines (hyphens normalised), at most 30 lines per call, so a long page is several calls. A page with no text layer is sent as a 150 dpi PNG if the model can read images; otherwise no call is made and the page is recorded as unread ("model cannot read images"). The answer is a JSON schema of rows with `date`, `check_number`, `vendor_name`, `amount` (a string, never a float) and `void`; there is no description field, which saves output tokens. Each row goes through the same pydantic model as the other methods; a row that fails is kept in `rows_rejected` with its raw JSON. A row marked void is a reject with the text method's reason and is counted in the void lines and void total like decision 35. On a text page a row is also kept only if its check number, its amount (with sign) and its date are all printed on one source line (dates are compared after normalising), and one line can ground only one row; otherwise it is rejected as "not found on page". Image pages have no text to check against, so their rows carry the flag `image_page`. A reply cut off by the token limit is split in half and tried once more; if a half is cut off again the page counts as unread. A non-retryable error stops the file but keeps the rows and calls already made; three pages in a row lost to retryable errors do the same (the service is down). The printed total is never taken from the model: it is the text method's total for the same file when there is one, else read from the page lines with decision 33's ranking.
+
+### 40. LLM and OCR are a fallback and an evaluation sample, not the main path
+
+Options considered:
+- Run the model on every file by default: slow and paid, for files the text method already reads exactly.
+- Run it only on files nobody doubts: tells us nothing about how good it is.
+- Run it on demand: `--only-suspect` (files whose text status is `partial`, `suspect` or `failed`), `--pages 1-3,7` (only those pages of each file), `--limit-pages N` (a hard cap on pages read in the whole run: the run stops cleanly and the files it touched end `partial`).
+
+Chosen: the third. The gate (decision 32) still decides the status, in `files.llm_status` / `llm_reason`: a file whose pages were not all read is `partial` with the reason ("sampled 3 of 28 pages", "2 pages unread: model cannot read images"), because its rows cannot be compared with a printed total; a file read fully is judged like a text file. Rows are staged under `extract_method = 'llm'` next to the text rows, with the same `row_id` for the same payment, so PR 4 can compare methods. Every call is recorded in `llm_calls` (run id, provider, model, page, chunk, tokens, latency, truncated, error) in the same transaction as the rows and kept when a file is redone. Slow local models on a CPU can take minutes per page, so `--pages` and `--limit-pages` are the way to sample one.
+
+### 41. Token prices are optional and never built in
+
+Options considered:
+- A price table in the code: out of date as soon as a provider changes a price, and wrong for local models.
+- Always require prices: blocks the free path.
+- `LLM_PRICE_IN_PER_MTOK` and `LLM_PRICE_OUT_PER_MTOK` in `.env`, dollars per million tokens, both optional.
+
+Chosen: the third. A cost is computed per call (and in the run summary) only when both prices are set and the provider reported tokens; otherwise `llm_calls.cost_usd` is NULL and the summary prints tokens only. A negative or non-numeric price stops the run with the variable's name.
+
+### 42. `validate` only flags: row checks and check order
+
+Options considered:
+- Also compare the sum of a file with its printed total, and flag repeated payment keys (the first version).
+- Fix or delete what it flags: loses the evidence.
+- Two checks, written to `validation_results` and never touching a row. Row checks per staged payment: amount not zero unless void (matched as the word "void", so `AVOIDANCE` is not a void), date between 2000-01-01 and today, check number shaped like an id, vendor present. File check: check order, the share of numeric check numbers that go down must be at most 20%, from the order in `row_sources` (page, seq), skipped for a file whose links have no seq.
+
+Chosen: the third. The sum against the printed total is decision 32's check, already in `files.extract_status` for every method (verified on main: the gate, with the total ranking of decision 33, is the only place that compares them, and a second copy would drift). The duplicate-key check is dropped: on the real text rows 425 keys repeat (1,063 extra rows, e.g. the same check, date, amount and vendor on several lines), and they are separate lines of the register that add up to its printed total (decision 23), so the check flagged real data and taught nothing. Results are replaced per method on each run: `crp validate [--method m]`.
+
+### 43. `row_sources` carries page and seq; there is no `file_rows`
+
+Options considered:
+- A new `file_rows` table and `rows_extracted.seq` (the first version): a second copy of the links that `row_sources` (decision 24) already holds, and a `seq` on a row that several files share is only true for one of them.
+- Order from `rows_extracted.page` alone: no order inside a page.
+- Add `page` and `seq` (the index of the row in that file's output, from 0) to `row_sources`, which is already one row per file and payment.
+
+Chosen: the third. A payment found in two files has a page and a position in each. Links made before this PR get their page and a NULL seq (order unknown), and validation skips order for such a file. The migrations are `ALTER ... IF NOT EXISTS`, so a database from PR 2 opens as it is. `file_extracts.pages_extracted` says how many pages a method read; `ocr_pages`, `llm_calls` and `validation_results` are the three new tables.

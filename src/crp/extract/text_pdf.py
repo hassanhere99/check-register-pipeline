@@ -9,6 +9,7 @@ that produced it.
 
 import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -40,7 +41,8 @@ from crp.extract.money import (
 from crp.models import ExtractedRow, RejectedRow, make_row_id
 
 __all__ = [
-    "FileResult", "extract_pdf", "is_scanned", "parse_money", "parse_page_text",
+    "FileResult", "drafts_to_rows", "extract_lines", "extract_pdf", "is_scanned",
+    "page_lines", "parse_money", "parse_page_text",
 ]  # fmt: skip
 
 METHOD = "text"
@@ -126,7 +128,7 @@ class FileResult:
     rejects: list[RejectedRow] = field(default_factory=list)
     pages: int = 0
     scanned_pages: list[int] = field(default_factory=list)
-    printed_total: Decimal | None = None  # for the quality gate and PR 3
+    printed_total: Decimal | None = None  # for the quality gate and the other methods
     total_rank: int = 0
     layout: str = GENERIC
     skip_reason: str | None = None  # set: recognised but deliberately not extracted
@@ -134,6 +136,10 @@ class FileResult:
     void_lines: int = 0  # voided checks seen (kept in rows_rejected, not payments)
     void_total: Decimal = Decimal(0)
     printed_voids: Decimal | None = None  # the register's own "total checks voided"
+    method: str = METHOD  # which extraction method produced this (text, ocr, llm)
+    pages_extracted: int = 0  # pages that were read and parsed
+    unread_pages: list[int] = field(default_factory=list)  # asked for, but could not be read
+    unread_reason: str = ""  # one phrase for why (shown in files.*_reason)
 
     def offer_total(self, value: Decimal, rank: int) -> None:
         """Keep the strongest printed total. A plain 'Total' never replaces a grand total."""
@@ -145,7 +151,7 @@ def _reject(result: FileResult, agency_id: str, sha256: str, page_no: int, line:
     result.rejects.append(
         RejectedRow(
             agency_id=agency_id, source_sha256=sha256, page=page_no,
-            raw_line=line.strip(), reason=why, extract_method=METHOD,
+            raw_line=line.strip(), reason=why, extract_method=result.method,
         )
     )  # fmt: skip
 
@@ -380,63 +386,107 @@ def _normalised(lines: list[Line]) -> str:
     return "\n".join(re.sub(r"\s+", " ", ln.text).strip().casefold() for ln in lines)
 
 
+def drafts_to_rows(
+    drafts: list[_Draft], agency_id: str, sha256: str, method: str, seen: dict[str, int]
+) -> list[ExtractedRow]:
+    """Drafts to rows. seen counts row ids already made in this file (occurrence, decision 23)."""
+    rows = []
+    for d in drafts:
+        row = ExtractedRow(
+            agency_id=agency_id, source_sha256=sha256, page=d.page,
+            payment_date=d.payment_date, check_number=d.check_number,
+            vendor_name=d.vendor, amount=d.amount, description=d.description,
+            extract_method=method, wrap_lines=d.wrap_lines,
+            account_number=d.account_number, account_name=d.account_name,
+            fund=d.fund, department=d.department, invoice_number=d.invoice_number,
+            flags=",".join(d.flags),
+        )  # fmt: skip
+        n = seen[row.row_id] = seen.get(row.row_id, 0) + 1
+        if n > 1:  # same key again inside one file: a second payment, see decision 23
+            row.row_id = make_row_id(
+                agency_id, d.check_number, d.payment_date, d.amount,
+                occurrence=n, vendor=d.vendor,
+            )
+        rows.append(row)
+    return rows
+
+
+def extract_lines(
+    page_count: int,
+    lines_for_page: Callable[[int], list[Line] | None],
+    agency_id: str,
+    sha256: str,
+    layout: str | None = None,
+    *,
+    method: str = METHOD,
+    pages: set[int] | None = None,
+) -> FileResult:
+    """Find the layout, then parse each page. Where the lines come from is the caller's business.
+
+    lines_for_page(n) gives page n's lines, or None when the page has nothing to read (a scan,
+    for the text method). pages restricts the run to those page numbers.
+    """
+    if layout and layout != GENERIC and layout not in LAYOUTS:
+        raise ValueError(f"unknown layout {layout!r}")
+    result = FileResult(method=method, pages=page_count)
+    seen: dict[str, int] = {}  # row_id -> how many times this file has produced it
+    cache: dict[int, list[Line] | None] = {}
+
+    def get(page_no: int) -> list[Line] | None:
+        if page_no not in cache:
+            cache[page_no] = lines_for_page(page_no)
+        return cache[page_no]
+
+    chosen: Layout | None = LAYOUTS[layout] if layout in LAYOUTS else None
+    if layout is None:
+        for page_no in range(1, min(page_count, DETECT_PAGES) + 1):
+            lines = get(page_no)
+            if lines is None:
+                continue
+            hit = find_header(lines)
+            if hit:
+                chosen = hit[0]
+                break
+    if chosen:
+        result.layout = chosen.name
+        if chosen.skip_reason:
+            result.skip_reason = chosen.skip_reason
+            return result
+    texts: list[str] = []
+    carried = None
+    for page_no in range(1, page_count + 1):
+        if pages is not None and page_no not in pages:
+            continue
+        lines = get(page_no)
+        if page_no > DETECT_PAGES:
+            cache.pop(page_no, None)  # keep memory flat on long files
+        if lines is None:
+            result.scanned_pages.append(page_no)
+            continue
+        result.pages_extracted += 1
+        texts.append(_normalised(lines))
+        if chosen:
+            drafts, carried = parse_profile_page(
+                chosen, lines, page_no, result, agency_id, sha256, carried
+            )
+        else:
+            text = "\n".join(ln.text for ln in lines)
+            drafts = parse_page_text(text, page_no, result, agency_id, sha256)
+        result.rows += drafts_to_rows(drafts, agency_id, sha256, method, seen)
+    result.text_sha256 = hashlib.sha256("\n\f".join(texts).encode()).hexdigest()
+    return result
+
+
 def extract_pdf(
     path: Path, agency_id: str, sha256: str, layout: str | None = None
 ) -> FileResult:
     """layout: a name from LAYOUTS or 'generic' to force one. None detects it from the header."""
     if layout and layout != GENERIC and layout not in LAYOUTS:
         raise ValueError(f"unknown layout {layout!r}")
-    result = FileResult()
-    seen: dict[str, int] = {}  # row_id -> how many times this file has produced it
     with pdfplumber.open(path) as pdf:
-        result.pages = len(pdf.pages)
-        pages: dict[int, list[Line]] = {}
-        chosen: Layout | None = LAYOUTS[layout] if layout in LAYOUTS else None
-        if layout is None:
-            for page_no, page in enumerate(pdf.pages[:DETECT_PAGES], start=1):
-                if is_scanned(page):
-                    continue
-                pages[page_no] = page_lines(page)
-                hit = find_header(pages[page_no])
-                if hit:
-                    chosen = hit[0]
-                    break
-        if chosen:
-            result.layout = chosen.name
-            if chosen.skip_reason:
-                result.skip_reason = chosen.skip_reason
-                return result
-        texts: list[str] = []
-        carried = None
-        for page_no, page in enumerate(pdf.pages, start=1):
-            if is_scanned(page):
-                result.scanned_pages.append(page_no)
-                continue
-            lines = pages.get(page_no) or page_lines(page)
-            texts.append(_normalised(lines))
-            if chosen:
-                drafts, carried = parse_profile_page(
-                    chosen, lines, page_no, result, agency_id, sha256, carried
-                )
-            else:
-                text = "\n".join(ln.text for ln in lines)
-                drafts = parse_page_text(text, page_no, result, agency_id, sha256)
-            for d in drafts:
-                row = ExtractedRow(
-                    agency_id=agency_id, source_sha256=sha256, page=d.page,
-                    payment_date=d.payment_date, check_number=d.check_number,
-                    vendor_name=d.vendor, amount=d.amount, description=d.description,
-                    extract_method=METHOD, wrap_lines=d.wrap_lines,
-                    account_number=d.account_number, account_name=d.account_name,
-                    fund=d.fund, department=d.department, invoice_number=d.invoice_number,
-                    flags=",".join(d.flags),
-                )  # fmt: skip
-                n = seen[row.row_id] = seen.get(row.row_id, 0) + 1
-                if n > 1:  # same key again inside one file: a second payment, see decision 23
-                    row.row_id = make_row_id(
-                        agency_id, d.check_number, d.payment_date, d.amount,
-                        occurrence=n, vendor=d.vendor,
-                    )
-                result.rows.append(row)
-    result.text_sha256 = hashlib.sha256("\n\f".join(texts).encode()).hexdigest()
-    return result
+
+        def lines_for_page(page_no: int) -> list[Line] | None:
+            page = pdf.pages[page_no - 1]
+            return None if is_scanned(page) else page_lines(page)
+
+        return extract_lines(len(pdf.pages), lines_for_page, agency_id, sha256, layout)
