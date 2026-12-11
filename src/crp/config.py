@@ -23,7 +23,15 @@ class Settings:
     contact_email: str
     data_dir: Path = Path("data")
     sources_csv: Path = Path("sources.csv")
-    llm_model: str = ""
+    llm_provider: str = "ollama"  # anthropic | ollama | openai
+    llm_model: str = ""  # required only when running --method llm
+    llm_base_url: str = ""  # "" means the provider's default
+    llm_api_key: str = ""
+    llm_vision: bool = False  # can the model read page images
+    llm_max_tokens: int = 2048
+    llm_num_ctx: int = 8192  # ollama only
+    llm_image_dpi: int = 150
+    llm_timeout_seconds: float = 900.0
     # Dollars per million tokens, from the provider's pricing page. None until filled in .env.
     llm_price_in_per_mtok: Decimal | None = None
     llm_price_out_per_mtok: Decimal | None = None
@@ -41,14 +49,49 @@ class Settings:
         return f"check-register-pipeline (learning project; {self.contact_email})"
 
 
+PROVIDERS = ("anthropic", "ollama", "openai")
+DEFAULT_BASE_URL = {
+    "ollama": "http://localhost:11434",
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "",
+}
+
+
 def _price(name: str) -> Decimal | None:
     value = os.environ.get(name, "").strip()
     if not value:
         return None
     try:
-        return Decimal(value)
+        price = Decimal(value)
     except InvalidOperation:
         raise SystemExit(f"{name} must be a number, got {value!r}") from None
+    if not price.is_finite() or price < 0:
+        raise SystemExit(f"{name} must be zero or more, got {value!r}")
+    return price
+
+
+def _number(name: str, default, kind=int, minimum=1):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        n = kind(value)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number, got {value!r}") from None
+    if n < minimum:
+        raise SystemExit(f"{name} must be at least {minimum}, got {value!r}")
+    return n
+
+
+def _flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise SystemExit(f"{name} must be true or false, got {value!r}")
 
 
 def get_settings(require_email: bool = True) -> Settings:
@@ -57,9 +100,25 @@ def get_settings(require_email: bool = True) -> Settings:
     if require_email and (not email or email == "you@example.com"):
         # A crawler with no way to contact its owner is rude, so refuse to start.
         raise SystemExit("Set CONTACT_EMAIL in .env (it goes into the User-Agent).")
+    provider = os.environ.get("LLM_PROVIDER", "").strip().lower() or "ollama"
+    if provider not in PROVIDERS:
+        raise SystemExit(f"LLM_PROVIDER must be one of {', '.join(PROVIDERS)}, got {provider!r}")
+    key = os.environ.get("LLM_API_KEY", "").strip()
+    if not key and provider == "anthropic":
+        key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    elif not key and provider == "openai":
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
     return Settings(
         contact_email=email,
-        llm_model=os.environ.get("LLM_MODEL", ""),
+        llm_provider=provider,
+        llm_model=os.environ.get("LLM_MODEL", "").strip(),
+        llm_base_url=os.environ.get("LLM_BASE_URL", "").strip() or DEFAULT_BASE_URL[provider],
+        llm_api_key=key,
+        llm_vision=_flag("LLM_VISION", provider != "ollama"),
+        llm_max_tokens=_number("LLM_MAX_TOKENS", 2048),
+        llm_num_ctx=_number("LLM_NUM_CTX", 8192),
+        llm_image_dpi=_number("LLM_IMAGE_DPI", 150),
+        llm_timeout_seconds=_number("LLM_TIMEOUT_SECONDS", 900.0, float),
         llm_price_in_per_mtok=_price("LLM_PRICE_IN_PER_MTOK"),
         llm_price_out_per_mtok=_price("LLM_PRICE_OUT_PER_MTOK"),
     )

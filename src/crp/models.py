@@ -56,7 +56,7 @@ class ExtractedRow(BaseModel):
     invoice_number: str | None = None
     # Comma-separated notes: vendor_truncated, misplaced_comma, fiduciary_star
     flags: str = ""
-    extract_method: Literal["text"]  # PR 3 adds "ocr" and "llm"
+    extract_method: Literal["text", "ocr", "llm"]
     row_id: str = ""
 
     @field_validator("amount", mode="before")
@@ -91,4 +91,4 @@ class RejectedRow(BaseModel):
     page: int = Field(ge=1)
     raw_line: str
     reason: str
-    extract_method: Literal["text"]
+    extract_method: Literal["text", "ocr", "llm"]
