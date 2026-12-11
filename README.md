@@ -1,12 +1,37 @@
 # check-register-pipeline
 
-Small end-to-end pipeline for US local government spending data.
+Small end-to-end pipeline for US local government spending data. It crawls the check registers
+(lists of payments) that local governments publish as PDFs, reads the rows out of them, checks
+them against the totals printed on the registers, scores the extraction methods against a
+hand-typed gold set, groups vendor-name variants, and writes the result as Parquet files that
+DuckDB can query on your machine. Loading the same tables into BigQuery is optional. It is a
+learning project: every design choice, with the options that were rejected, is in
+`docs/decisions.md`.
 
-## How to run (stage 1: crawl)
+## Quick start
+
+You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). Nothing below needs a cloud
+account or an API key.
 
 ```
 uv sync
-cp .env.example .env     # then set CONTACT_EMAIL (it goes into the User-Agent)
+cp .env.example .env            # then set CONTACT_EMAIL (it goes into the crawler User-Agent)
+uv run crp crawl                # save the PDFs from sources.csv under data/raw/
+uv run crp extract --method text
+uv run crp finalize             # one row per distinct payment -> rows_final
+uv run crp match                # group vendor-name variants -> vendors
+uv run crp export               # data/export/*.parquet
+uv run crp query sql/spend_by_vendor.sql
+```
+
+Each command reads only what the earlier ones wrote, so a stage can be re-run on its own. Run
+`finalize` and then `match` again after any extraction change: `finalize` empties the vendor
+tables, and `export` stops with a message if `match` has not run since. The stages are described
+below; `uv run crp --help` lists every command. Loading into BigQuery (optional) is stage 6.
+
+## Stage 1: crawl
+
+```
 uv run crp crawl         # all sources in sources.csv
 uv run crp crawl --agency potter_tx
 uv run pytest
@@ -156,3 +181,99 @@ Vendor ids are kept in `vendor_ids` across runs, so they do not change when coun
 
 Before trusting the thresholds, read 20 rows of `vendor_review_pairs` and 20 vendors with more
 than one alias in `vendor_aliases`, and move `MERGE_AT` and `REVIEW_AT` only after that.
+
+## Stage 6: export, query, load
+
+```
+uv run crp export                    # data/export/<table>.parquet
+uv run crp export --format csv       # the same tables as CSV instead
+uv run crp query sql/top_vendors_across_agencies.sql
+uv run crp query sql/spend_by_vendor.sql --limit 50
+uv sync --extra bigquery             # only for crp load
+uv run crp load --dry-run            # export Parquet, print the plan, send nothing
+uv run crp load
+```
+
+`export` writes five tables, each from the final tables in `state.duckdb` (decisions 65 to 67):
+
+| Table | One row per | Notes |
+| --- | --- | --- |
+| `payments` | distinct payment | `rows_final` as it is, plus `agency_name` and `vendor_canonical`. `n_sources` is the number of files that printed the payment, `final_status` is `verified` or `unverified`, `payee_kind` is vendor, payroll, tax_benefit or government. `amount` is exact (DECIMAL(18,2), BigQuery NUMERIC), never a float. |
+| `payment_sources` | payment and file that printed it | `row_id`, `extract_method`, `source_sha256`, `page`, `url`. How to get from a payment to its PDF. |
+| `vendors` | vendor | `canonical_name`, `n_aliases`, `n_rows`, `total_amount`, `payee_kind`. |
+| `vendor_aliases` | name variant | `vendor_name_norm` to `vendor_id`, with `n_rows`. |
+| `vendor_review_pairs` | pair left apart | Names `match` did not merge; a person decides. |
+
+`payments` is not deduplicated again on export: a year-to-date register repeats earlier payments
+in every new file, and `finalize` has already made that one row per payment. A sum over
+`payments.amount` is the total of `rows_final`. A "vendors only" figure is
+`WHERE payee_kind = 'vendor'`. The key of `payments` is `(row_id, extract_method)`, the same as in `rows_final`. Export stops if any row has no `vendor_id` (run `match` after
+`finalize`). A CSV export replaces a Parquet one, and the reverse, so the two never mix.
+
+**Query it locally.** `crp query file.sql` runs an SQL file with DuckDB over the export, with the
+five tables as views, and prints a table (`--limit`, default 25). The files in `sql/` use plain
+table names and only SQL that DuckDB and BigQuery share, so each one runs unchanged in both:
+
+- `spend_by_vendor.sql`: top vendors per agency with `payee_kind = 'vendor'`, payroll left out.
+- `spend_by_vendor_per_agency.sql`: spend per vendor and agency in a date range, every payee kind.
+- `top_vendors_across_agencies.sql`: the same name across agencies.
+- `payments_printed_in_several_files.sql`: payments in more than one file, with their URLs.
+- `vendor_review_pairs.sql`: the name pairs waiting for a decision.
+
+**Load into BigQuery (optional).** `crp load` exports Parquet and then replaces the five tables
+in `GCP_PROJECT.BQ_DATASET` with load jobs (`WRITE_TRUNCATE`, explicit schema, `payments`
+clustered by `agency_id`, `vendor_id`). Install the client with `uv sync --extra bigquery` and
+log in once with `gcloud auth application-default login`: no key file is used or needed, and none
+should ever go in this repo (decisions 68 to 72). Set `GCP_PROJECT` (and optionally `BQ_DATASET`,
+`BQ_LOCATION`, `BQ_PARTITIONING`) in `.env`. The dataset is created if it is missing. Afterwards
+the row count of each table is compared with the export and any difference is an error. To run
+an example in BigQuery, dry-run it first to see the bytes scanned:
+
+```
+bq query --use_legacy_sql=false --dataset_id=PROJECT:DATASET --dry_run < sql/spend_by_vendor.sql
+bq query --use_legacy_sql=false --dataset_id=PROJECT:DATASET < sql/spend_by_vendor.sql
+```
+
+The load is written for the BigQuery sandbox, a project with no billing: no DML and no
+streaming, so only load jobs are used, and tables expire after 60 days (run `crp load` again).
+Partitioning is off by default because in the sandbox a partition expires 60 days after its own
+date, so a table partitioned on `payment_date` would lose every older payment as it loads.
+`BQ_PARTITIONING=month` is for projects with billing on. To switch modes, drop the payments
+table first (`bq rm -t project.dataset.payments`); `crp load` refuses to load over a table whose
+layout differs and prints that command. Decision 71 has the details.
+
+## Results on the real data
+
+Cass County and Potter County, Texas, 17 PDFs, run with `crp extract --method text`, `finalize`,
+`match`, `export`:
+
+| Table | Rows |
+| --- | --- |
+| `payments` | 6,646 (total 11,565,710.80, all `verified`, 37 printed in more than one file) |
+| `payment_sources` | 6,683 |
+| `vendors` | 631 (from 633 names) |
+| `vendor_aliases` | 633 |
+| `vendor_review_pairs` | 8 |
+
+The match thresholds and the payee-kind rules are defaults read from these two agencies, not
+findings about others. The BigQuery load has been tested only against a fake client, never
+against a real project.
+
+## What breaks and what's next
+
+- Rows are read with layout profiles or line rules (a date, an amount); a layout it does not know
+  becomes rejects, not rows. Scanned pages need `--method ocr` or `llm`.
+- Two real payments with the same agency, check number, date, amount and vendor have one
+  `row_id` and appear once (decision 23).
+- The printed-total check can pass when two errors cancel out, and files with no passing method
+  are still exported, marked `unverified`.
+- About 50 gold rows cannot give an accuracy figure worth quoting.
+- Vendor blocking misses typos in the first letters of a name, and chained matches can merge
+  names that are clearly different. Matching stays inside one agency by default.
+- The `payee_kind` rules miss spellings they were not written from (for example an insurer's
+  claims wire is tagged `vendor`).
+- `crp load` replaces whole tables. With billing on, `MERGE` or partition replacement would be
+  the next step; not built.
+
+Every design choice, with the options that were rejected, is in
+[docs/decisions.md](docs/decisions.md).

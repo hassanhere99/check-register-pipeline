@@ -17,6 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 anthropic = ["anthropic>=2.17"]
 ocr = ["pdf2image", "pytesseract"]
+bigquery = ["google-cloud-bigquery>=3.47.1"]
 
 [project.scripts]
 crp = "crp.cli:app"
@@ -24,6 +25,7 @@ crp = "crp.cli:app"
 [dependency-groups]
 dev = [
     "anthropic>=2.17",
+    "google-cloud-bigquery>=3.47.1",
     "pdf2image>=1.17.1",
     "pytesseract>=0.3.13",
     "pillow>=13.0.0",

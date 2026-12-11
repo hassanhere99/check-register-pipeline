@@ -592,3 +592,78 @@ Options considered:
 - Send the pair to `vendor_review_pairs` with the reason "truncation prefix", whatever the score, and never merge it automatically.
 
 Chosen: the third. A name with the `vendor_truncated` flag (on any of its rows) that is a string prefix of another name in the same agency makes one pair, found by a sorted-name scan so no shared block is needed; the digit guard still applies. The score is stored but does not decide. The real data has no such pair (cut names in Cass have no longer spelling there), so this is covered by tests and not yet by real data. The review table is not yet read by anything: a person's decision is not stored, so the same pair is listed again on the next run.
+
+## PR 6: export, BigQuery load, README
+
+### 65. The exported payments are `rows_final`, one row per payment, with no further dedupe
+
+Options considered:
+- Keep the newest file's copy of each payment on export (what PR 6 first did, written when `rows_final` still had one row per file): a second dedupe on top of the first, with its own tie-break rules and a hidden dependence on `files.fetched_at`.
+- Export `rows_final` as it is. `finalize` already writes one row per distinct payment (decision 55), and the files that printed it stay in `row_sources`.
+- Export one row per payment per file and let the reader dedupe: sums over the table would count a repeated payment once per file.
+
+Chosen: the second. `payments` has the columns of `rows_final` (`row_id`, `extract_method`, `agency_id`, `payment_date`, `check_number`, `vendor_name_raw`, `vendor_name_norm`, `amount`, `description`, `flags`, `account_number`, `account_name`, `fund`, `department`, `invoice_number`, `n_sources`, `first_source_sha256`, `final_status`, `vendor_id`, `payee_kind`) plus `agency_name` (from `agencies.csv`) and `vendor_canonical` (from `vendors`). The count of files is called `n_sources`, as in `rows_final`, and not renamed on export, so a name means one thing everywhere. `(row_id, extract_method)` is the key, as in `rows_final`. Nothing is dropped, so the total of `payments.amount` is the total of `rows_final.amount`, and every payee kind stays (decision 63): a "vendors only" figure is a filter on `payee_kind`, not a smaller table. The export stops with a message to run `crp match` if any row has no `vendor_id`, and when `rows_final` is empty. It also stops if a duplicate `vendor_id` in `vendors` would multiply rows in the join. Weak spot: two real payments with the same agency, check number, date, amount and vendor have one `row_id` (decision 23) and appear once.
+
+### 66. Parquet is the main output, CSV is optional, and the same SQL runs locally with DuckDB
+
+Options considered:
+- Make BigQuery the only way to read the result: nothing to build locally, but a reader needs a Google Cloud project, a login and, after 60 days in the sandbox, a reload.
+- CSV as the main format: opens in anything, but types are guessed or must be spelled out, and quoting of vendor names with commas is a source of silent damage.
+- Parquet written by DuckDB with every column cast to an explicit type, CSV as `--format csv`, and `crp query` to run an SQL file over the files with DuckDB.
+
+Chosen: the third. `crp export` writes `data/export/<table>.parquet` (default) or `.csv` for five tables, and removes the other format's files so no stale set can be read. The types are written once in `export.py`: `DECIMAL(18, 2)` for amounts (Parquet decimal, which BigQuery reads as NUMERIC, so no float is involved, decision 22), DATE, BIGINT for counts, DOUBLE for the match score, VARCHAR. `crp query file.sql` creates DuckDB views named `payments`, `payment_sources`, `vendors`, `vendor_aliases` and `vendor_review_pairs` over the files (a CSV export is read as text and cast to the same types) and prints the result. The files in `sql/` use plain names and only syntax DuckDB and BigQuery share (`STRING_AGG`, `DATE '...'`, `COUNT(DISTINCT ...)`, no backticks), so one file runs in both: in BigQuery with `bq query --use_legacy_sql=false --dataset_id=PROJECT:DATASET < file.sql`. The cost is that new SQL has to keep to the common subset (no `QUALIFY`, `GROUP BY ALL` or `::`), and a test runs every file in `sql/` on a small export so a break shows up. DuckDB is already a dependency.
+
+### 67. `payment_sources`: the way from a payment back to its PDF
+
+Options considered:
+- Only `n_sources` and `first_source_sha256` on `payments`: small, but a reader who wants to check a row has to open DuckDB and join `row_sources` to `files` by hand.
+- Export `row_sources` as it is: the sha256 of each file, but no URL.
+- A `payment_sources` table: one row per payment per file that printed it, with `page` and the file's `url`.
+
+Chosen: the third. It is `row_sources` for the rows that are in `rows_final`, joined to `files` for the URL (the smallest URL when a file was fetched from several). On the real data it has 6,683 rows for 6,646 payments, which is the 6,683 links found at extraction. `page` is NULL for links made before pages were recorded. `sql/payments_printed_in_several_files.sql` uses it to list the URLs of payments printed in more than one file.
+
+### 68. BigQuery is an optional extra, imported when `crp load` runs
+
+Options considered:
+- A required dependency (what PR 6 first did): `uv sync` pulls in Google's client and its dependencies for everyone, including people who only read the local files.
+- An optional extra, `uv sync --extra bigquery`, imported inside the functions that use it, as `anthropic` and `ocr` are (decisions 37 to 40).
+- A separate script outside the package: nothing in `crp` depends on it, but the load logic and its tests would drift from the export.
+
+Chosen: the second. Without the extra, `crp load` stops with "BigQuery loading needs the 'bigquery' extra: uv sync --extra bigquery". `crp load --dry-run` needs neither the extra nor a login: it exports Parquet and prints the plan, from the same column lists the export uses, so the schema it shows is the schema of the files. The client library is also in the `dev` group so the tests, which use a fake client and make no network call, can import its types.
+
+### 69. Log in with Application Default Credentials, no key file
+
+Options considered:
+- A service account key file: works anywhere, but it is a long-lived secret that can end up in a repo, a backup or a chat.
+- A key or token in `.env`: same risk, and the code would have to pass it around.
+- Application Default Credentials: `gcloud auth application-default login` once on the machine, and the client library finds the credentials by itself.
+
+Chosen: ADC. No secret is stored in the project, so none can be committed, and the code reads no credential. Only `GCP_PROJECT`, `BQ_DATASET`, `BQ_LOCATION` and `BQ_PARTITIONING` go in `.env`, and none is secret. For a scheduled job on a server the right version is a service account attached to the job or workload identity, which ADC also picks up. The cost is that a person has to log in on the machine that runs `crp load`, and the login expires. Missing credentials give "No Google credentials found. Run `gcloud auth application-default login`" and exit code 1. The code has never been run against a real BigQuery project: the tests use a fake client.
+
+### 70. Replace the tables on every load (WRITE_TRUNCATE), no incremental load
+
+Options considered:
+- Append new rows: cheap on a big table, but in the sandbox it means an append job that duplicates rows when a load is repeated, and it cannot fix a row that changed.
+- `MERGE` on `row_id`: the right tool for upserts, and not available in the sandbox (no DML).
+- A full reload: every `crp load` replaces each of the five tables with a load job and `WRITE_TRUNCATE`.
+
+Chosen: the full reload. The sandbox allows load jobs and nothing that changes rows, and the data is small (thousands to a few hundred thousand rows), so reloading everything is fast and has no state to get wrong. It is idempotent: a second run gives the same tables, and a change in extraction or matching reaches BigQuery by loading again. A failed load job leaves the old table in place. The dataset is created when missing, and a dataset that exists in another location than `BQ_LOCATION` stops the load, because a location cannot change. After loading, the row count BigQuery reports for each table must equal the number exported, more or fewer, or the load exits with 1 and names the table. Once billing is on and the table is large, `MERGE` from a staging table or partition replacement (`table$202403`) are the next steps; the rule for finding changed rows is not built.
+
+### 71. No partitioning by default in the sandbox, month partitioning as an option
+
+Options considered:
+- No partitioning: simplest, and fine for a table of this size, where a date filter scans a few megabytes.
+- Daily partitions: registers are posted by check run, so many days have no rows, and a few years of a few agencies would be over a thousand tiny partitions that make queries no cheaper.
+- Monthly partitions on `payment_date`, switched on with `BQ_PARTITIONING=month`.
+
+Chosen: none by default, month as an option. In the sandbox every partition expires after 60 days, counted from the partition's own date and not from the load, so a payment from 2021 goes into a partition that is already expired and is dropped as it is created. The registers here start in 2020 or later, so a month-partitioned load in the sandbox could succeed and lose almost every row (BigQuery documentation on partitioned tables, https://cloud.google.com/bigquery/docs/managing-partitioned-tables; not tested here). Without partitioning the table-level 60 day expiry applies to the whole table and the rows stay until it expires. Switch to month when billing is on and the table is big enough for pruning to matter; the load then leaves partition expiration unset and prints a warning that this works only with billing. Two guards: the exact row-count check after every load (decision 70), and a refusal to load over an existing `payments` table whose partitioning or clustering differs from the configuration, with the `bq rm -t` command to run first. `WRITE_TRUNCATE` is not relied on to change a table's layout.
+
+### 72. Cluster `payments` by `agency_id`, then `vendor_id`
+
+Options considered:
+- No clustering: simplest.
+- Cluster by `payment_date`: month partitioning covers it when it is on, and most questions group on agency and vendor.
+- Cluster by `agency_id`, `vendor_id`: the two columns most queries filter or group on after the date. The few-valued column goes first.
+- Cluster by `vendor_canonical`: matches the cross-agency question, but it is long text and the id is the cleaner key.
+
+Chosen: `agency_id`, `vendor_id`. The questions this table exists for are "what did this agency pay" and "what did this agency pay this vendor". Clustering does not expire anything, so it is safe in the sandbox (decision 71). On a table this small the saving is probably too small to see in a dry run, so the benefit is not measured. The other four tables are small lookups and are neither partitioned nor clustered.

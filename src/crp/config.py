@@ -54,10 +54,19 @@ class Settings:
     # Dollars per million tokens, from the provider's pricing page. None until filled in .env.
     llm_price_in_per_mtok: Decimal | None = None
     llm_price_out_per_mtok: Decimal | None = None
+    gcp_project: str = ""
+    bq_dataset: str = "check_registers"
+    bq_location: str = "US"
+    # "none" or "month" (decision 71). Month partitions expire in the sandbox, so none is default.
+    bq_partitioning: str = "none"
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / "state.duckdb"
+
+    @property
+    def export_dir(self) -> Path:
+        return self.data_dir / "export"
 
     @property
     def raw_dir(self) -> Path:
@@ -123,6 +132,13 @@ def _score(name: str, default: float) -> float:
         raise SystemExit(f"{name} must be a number, got {value!r}") from None
 
 
+def _partitioning() -> str:
+    value = os.environ.get("BQ_PARTITIONING", "").strip().lower() or "none"
+    if value not in ("none", "month"):
+        raise SystemExit(f"BQ_PARTITIONING must be none or month, got {value!r}")
+    return value
+
+
 def get_settings(require_email: bool = True) -> Settings:
     load_env()
     email = os.environ.get("CONTACT_EMAIL", "")
@@ -153,4 +169,8 @@ def get_settings(require_email: bool = True) -> Settings:
         llm_timeout_seconds=_number("LLM_TIMEOUT_SECONDS", 900.0, float),
         llm_price_in_per_mtok=_price("LLM_PRICE_IN_PER_MTOK"),
         llm_price_out_per_mtok=_price("LLM_PRICE_OUT_PER_MTOK"),
+        gcp_project=os.environ.get("GCP_PROJECT", "").strip(),
+        bq_dataset=os.environ.get("BQ_DATASET", "").strip() or "check_registers",
+        bq_location=os.environ.get("BQ_LOCATION", "").strip() or "US",
+        bq_partitioning=_partitioning(),
     )
