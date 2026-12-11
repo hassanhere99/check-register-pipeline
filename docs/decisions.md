@@ -101,7 +101,7 @@ Options considered:
 - Default to a placeholder email: the crawler would send a User-Agent nobody can answer.
 - Read .env ourselves and exit if CONTACT_EMAIL is missing or still the example value.
 
-Chosen: the last one. Real environment variables take precedence over .env.
+Chosen: the last one. Real environment variables take precedence over .env. The reader strips an unquoted value's trailing ` # comment` (a `#` with no space before it stays), takes the text inside matching single or double quotes (ignoring anything after the closing quote), and accepts an optional `export ` prefix.
 
 ### 12. Cross-host file links need an explicit allowlist (`file_hosts` in sources.csv)
 

@@ -1,9 +1,20 @@
 """Settings from .env and the environment. No python-dotenv: the format is trivial."""
 
 import os
+import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
+
+def _parse_value(raw: str) -> str:
+    """Quoted: text inside the quotes, rest ignored. Unquoted: drop a trailing `  # comment`."""
+    raw = raw.strip()
+    if raw[:1] in ("'", '"'):
+        end = raw.find(raw[0], 1)
+        if end != -1:
+            return raw[1:end]
+    return re.split(r"\s+#", raw, maxsplit=1)[0].strip().strip("\"'")
 
 
 def load_env(path: Path = Path(".env")) -> None:
@@ -15,7 +26,10 @@ def load_env(path: Path = Path(".env")) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+        key = key.strip()
+        if key.startswith("export") and key[6:7].isspace():
+            key = key[6:].strip()
+        os.environ.setdefault(key, _parse_value(value))
 
 
 @dataclass(frozen=True)

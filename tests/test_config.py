@@ -131,3 +131,53 @@ def test_bad_values_are_refused_by_name(llm_env, name, value):
 def test_zero_price_is_allowed(llm_env):
     llm_env.setenv("LLM_PRICE_IN_PER_MTOK", "0")
     assert get_settings().llm_price_in_per_mtok == Decimal(0)
+
+
+_ENV_NAMES = ("CONTACT_EMAIL", "LLM_PROVIDER", "LLM_MODEL")
+
+
+def _read_env(monkeypatch, tmp_path, text):
+    for name in _ENV_NAMES:  # setenv first so monkeypatch removes what load_env adds
+        monkeypatch.setenv(name, "x")
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text(text)
+    return get_settings(require_email=False)
+
+
+def test_dotenv_inline_comment_is_stripped(monkeypatch, tmp_path):
+    s = _read_env(monkeypatch, tmp_path, "CONTACT_EMAIL=me@example.org   # who to call\n")
+    assert s.contact_email == "me@example.org"
+
+
+def test_dotenv_provider_with_option_list_comment_is_valid(monkeypatch, tmp_path):
+    text = "LLM_PROVIDER=ollama          # anthropic | ollama | openai\n"
+    assert _read_env(monkeypatch, tmp_path, text).llm_provider == "ollama"
+
+
+def test_dotenv_hash_without_space_is_kept(monkeypatch, tmp_path):
+    s = _read_env(monkeypatch, tmp_path, "LLM_MODEL=a#b\n")
+    assert s.llm_model == "a#b"
+
+
+def test_dotenv_hash_inside_quotes_is_kept(monkeypatch, tmp_path):
+    s = _read_env(monkeypatch, tmp_path, 'LLM_MODEL="a # b"\n')
+    assert s.llm_model == "a # b"
+
+
+def test_dotenv_comment_after_closing_quote_is_ignored(monkeypatch, tmp_path):
+    text = "LLM_MODEL='my model'  # note\nCONTACT_EMAIL=\"me@example.org\" # x\n"
+    s = _read_env(monkeypatch, tmp_path, text)
+    assert (s.llm_model, s.contact_email) == ("my model", "me@example.org")
+
+
+def test_dotenv_export_prefix_is_accepted(monkeypatch, tmp_path):
+    text = "# comment\n\nexport LLM_PROVIDER=openai\nexport  CONTACT_EMAIL=me@example.org\n"
+    s = _read_env(monkeypatch, tmp_path, text)
+    assert (s.llm_provider, s.contact_email) == ("openai", "me@example.org")
+
+
+def test_real_environment_beats_dotenv(monkeypatch, tmp_path):
+    _read_env(monkeypatch, tmp_path, "")
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    (tmp_path / ".env").write_text("LLM_PROVIDER=openai  # nope\n")
+    assert get_settings(require_email=False).llm_provider == "anthropic"
