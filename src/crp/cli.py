@@ -9,9 +9,8 @@ import typer
 from crp import evaluate as ev
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
-from crp.extract.llm import make_extractor
-from crp.extract.ocr import DEFAULT_DPI
-from crp.extract.runner import run_llm, run_ocr, run_text
+from crp.extract.layouts import GENERIC, LAYOUTS
+from crp.extract.runner import run_text
 from crp.manifest import Manifest
 from crp.staging import Staging
 from crp.validate import Rules, summarize, validate_all
@@ -25,6 +24,7 @@ app = typer.Typer(help="check-register-pipeline", no_args_is_help=True)
 @app.callback()
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per model call is noise
 
 
 @app.command()
@@ -47,32 +47,99 @@ def crawl(agency: str = typer.Option(None, "--agency", help="Only crawl this age
         raise typer.Exit(1)
 
 
+def _parse_pages(spec: str) -> set[int]:
+    """'1-3,7' to {1, 2, 3, 7}."""
+    pages: set[int] = set()
+    try:
+        for part in spec.split(","):
+            low, _, high = part.strip().partition("-")
+            first, last = int(low), int(high or low)
+            if first < 1 or last < first:
+                raise ValueError(part)
+            pages.update(range(first, last + 1))
+    except ValueError:
+        typer.echo(f"Bad --pages {spec!r}. Use numbers and ranges like 1-3,7.", err=True)
+        raise typer.Exit(2) from None
+    return pages
+
+
 @app.command()
 def extract(
     method: str = typer.Option(..., "--method", help="Extraction method: text, ocr or llm"),
     agency: str = typer.Option(None, "--agency", help="Only extract this agency_id"),
-    force: bool = typer.Option(False, "--force", help="Redo files that already have a status"),
-    dpi: int = typer.Option(DEFAULT_DPI, "--dpi", help="ocr: render resolution"),
-    all_pages: bool = typer.Option(False, "--all-pages", help="ocr: also OCR pages with text"),
+    force: bool = typer.Option(False, "--force", help="Redo every file, whatever its status"),
+    retry_failed: bool = typer.Option(
+        False, "--retry-failed", help="Redo only files whose status is failed or suspect"
+    ),
+    dpi: int = typer.Option(300, "--dpi", help="ocr: resolution pages are rendered at"),
+    only_suspect: bool = typer.Option(
+        False,
+        "--only-suspect",
+        help="llm: only files whose text status is suspect, failed or partial",
+    ),
+    pages: str = typer.Option(
+        None, "--pages", help="llm: only these pages of each file, e.g. 1-3,7"
+    ),
+    limit_pages: int = typer.Option(
+        None, "--limit-pages", min=1, help="llm: read at most this many pages in the whole run"
+    ),
 ) -> None:
     """Pull payment rows out of PDFs in the manifest into the staging tables."""
     if method not in METHODS:
         typer.echo(f"Unknown method {method!r}. Use one of: {', '.join(METHODS)}.", err=True)
         raise typer.Exit(2)
-    settings = get_settings(require_email=False)  # extract makes no crawl requests
-    extractor = make_extractor(settings.llm_model) if method == "llm" else None
+    if force and retry_failed:
+        typer.echo("Use --force or --retry-failed, not both.", err=True)
+        raise typer.Exit(2)
+    for flag, value, only in (
+        ("--dpi", dpi != 300, "ocr"),
+        ("--only-suspect", only_suspect, "llm"),
+        ("--pages", pages is not None, "llm"),
+        ("--limit-pages", limit_pages is not None, "llm"),
+    ):
+        if value and method != only:
+            typer.echo(f"{flag} is only for --method {only}.", err=True)
+            raise typer.Exit(2)
+    page_set = _parse_pages(pages) if pages is not None else None
+    settings = get_settings(require_email=False)  # extract makes no requests to sites
+    layouts = {}
+    if settings.sources_csv.exists():
+        for s in read_sources(settings.sources_csv):
+            if s.layout and s.layout != GENERIC and s.layout not in LAYOUTS:
+                typer.echo(f"Unknown layout {s.layout!r} for {s.agency_id}", err=True)
+                raise typer.Exit(2)
+            if s.layout:
+                layouts.setdefault(s.agency_id, s.layout)
+    extractor = None
+    if method == "llm":
+        from crp.extract.llm import LlmExtractor, make_provider  # lazy: llm needs no OCR extra
+
+        extractor = LlmExtractor(make_provider(settings), image_dpi=settings.llm_image_dpi)
     manifest = Manifest(settings.db_path)
     try:
         if method == "ocr":
-            summary = run_ocr(manifest, agency=agency, force=force, dpi=dpi, all_pages=all_pages)
+            from crp.extract.runner import run_ocr
+
+            summary = run_ocr(
+                manifest, agency=agency, force=force, retry_failed=retry_failed,
+                layouts=layouts, dpi=dpi,
+            )  # fmt: skip
         elif extractor:
-            summary = run_llm(manifest, extractor, agency=agency, force=force)
+            from crp.extract.runner import run_llm
+
+            summary = run_llm(
+                manifest, extractor, agency=agency, force=force, retry_failed=retry_failed,
+                only_suspect=only_suspect, pages=page_set, limit_pages=limit_pages,
+                price_in=settings.llm_price_in_per_mtok, price_out=settings.llm_price_out_per_mtok,
+            )  # fmt: skip
         else:
-            summary = run_text(manifest, agency=agency, force=force)
+            summary = run_text(
+                manifest, agency=agency, force=force, retry_failed=retry_failed, layouts=layouts
+            )
     finally:
         manifest.close()
     typer.echo(summary.line())
-    if summary.failed:
+    if summary.failed or summary.error:
         raise typer.Exit(1)
 
 
@@ -81,7 +148,6 @@ def validate(
     method: str = typer.Option(None, "--method", help="Only this method (default: every method)"),
     min_date: str = typer.Option("2000-01-01", "--min-date", help="Earliest plausible date"),
     max_date: str = typer.Option(None, "--max-date", help="Latest plausible date (default today)"),
-    tolerance: str = typer.Option("0.00", "--tolerance", help="Allowed gap to the printed total"),
 ) -> None:
     """Flag suspicious rows and files in the staging tables. Nothing is changed or deleted."""
     if method and method not in METHODS:
@@ -91,9 +157,8 @@ def validate(
         rules = Rules(
             min_date=date.fromisoformat(min_date),
             max_date=date.fromisoformat(max_date) if max_date else None,
-            total_tolerance=Decimal(tolerance),
         )
-    except ValueError as e:  # bad date; Decimal's InvalidOperation is not a ValueError
+    except ValueError as e:
         typer.echo(f"Bad option: {e}", err=True)
         raise typer.Exit(2) from None
     settings = get_settings(require_email=False)
