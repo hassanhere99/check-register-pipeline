@@ -312,7 +312,7 @@ def settings(**kw):
 
 
 def test_make_provider_needs_a_model():
-    with pytest.raises(SystemExit, match="LLM_MODEL"):
+    with pytest.raises(SystemExit, match="LLM_MODEL in .env or as an environment variable"):
         make_provider(settings(llm_provider="ollama"))
 
 
@@ -327,7 +327,7 @@ def test_make_provider_ollama_needs_no_key_and_takes_its_settings():
 
 def test_make_provider_openai_and_anthropic_need_a_key():
     for name in ("openai", "anthropic"):
-        with pytest.raises(SystemExit, match="LLM_API_KEY"):
+        with pytest.raises(SystemExit, match="LLM_API_KEY.*in .env or as an environment variable"):
             make_provider(settings(llm_provider=name, llm_model="m"))
     p = make_provider(
         settings(llm_provider="openai", llm_model="m", llm_api_key="k",

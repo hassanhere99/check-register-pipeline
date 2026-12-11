@@ -139,6 +139,15 @@ CREATE TABLE IF NOT EXISTS vendor_ids (
 )
 """
 
+# Small facts about the last run of a stage. Today one key: vendor_scope, the scope `crp match`
+# used (decision 74). finalize removes it with the vendor tables it describes.
+PIPELINE_META = """
+CREATE TABLE IF NOT EXISTS pipeline_meta (
+    key    VARCHAR PRIMARY KEY,
+    value  VARCHAR NOT NULL
+)
+"""
+
 # Derived tables. finalize.py and match.py drop and recreate them on every run, so these are
 # the only place their columns are written down. Staging creates them empty so queries work
 # before the first run.
@@ -260,7 +269,7 @@ class Staging:
         for statement in SOURCE_MIGRATIONS:
             con.execute(statement)
         con.execute(BACKFILL_SOURCES)  # rows staged before row_sources existed
-        for statement in (OCR_PAGES, LLM_CALLS, VALIDATION_RESULTS, VENDOR_IDS):
+        for statement in (OCR_PAGES, LLM_CALLS, VALIDATION_RESULTS, VENDOR_IDS, PIPELINE_META):
             con.execute(statement)
         for t, ddl in DERIVED.items():
             con.execute(ddl.replace(f"CREATE TABLE {t}", f"CREATE TABLE IF NOT EXISTS {t}", 1))

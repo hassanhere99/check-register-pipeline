@@ -12,7 +12,7 @@ def clean_env(monkeypatch, tmp_path):
 
 
 def test_missing_contact_email_is_refused():
-    with pytest.raises(SystemExit, match="CONTACT_EMAIL"):
+    with pytest.raises(SystemExit, match="CONTACT_EMAIL in .env or as an environment variable"):
         get_settings()
 
 

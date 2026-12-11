@@ -367,7 +367,9 @@ class AnthropicProvider:
 def make_provider(s: Settings) -> LlmProvider:
     """The provider chosen in .env. Stops with a plain message when something is missing."""
     if not s.llm_model:
-        raise SystemExit("Set LLM_MODEL in .env (the model id to call).")
+        raise SystemExit(
+            "Set LLM_MODEL in .env or as an environment variable (the model id to call)."
+        )
     if s.llm_provider == "ollama":
         return OllamaProvider(
             s.llm_model, s.llm_base_url, supports_images=s.llm_vision,
@@ -375,8 +377,8 @@ def make_provider(s: Settings) -> LlmProvider:
         )  # fmt: skip
     if not s.llm_api_key:
         raise SystemExit(
-            f"Set LLM_API_KEY (or {s.llm_provider.upper()}_API_KEY) in .env for "
-            f"LLM_PROVIDER={s.llm_provider}."
+            f"Set LLM_API_KEY (or {s.llm_provider.upper()}_API_KEY) in .env or as an environment "
+            f"variable for LLM_PROVIDER={s.llm_provider}."
         )
     cls = AnthropicProvider if s.llm_provider == "anthropic" else OpenAIProvider
     return cls(

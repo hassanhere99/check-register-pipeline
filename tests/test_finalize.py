@@ -168,11 +168,70 @@ def test_raw_vendor_is_kept_and_norm_is_added(manifest):
 
 
 def test_a_cut_vendor_is_not_stripped_or_expanded(manifest):
-    stage(manifest, "f1", "text", [1], vendor="TEXAS ASSOCIATION OF CO", flags="vendor_truncated")
+    stage(
+        manifest, "f1", "text", [10001], vendor="TEXAS ASSOCIATION OF CO", flags="vendor_truncated"
+    )
     finalize(manifest.con)
     assert manifest.con.execute("SELECT vendor_name_norm, flags FROM rows_final").fetchone() == (
         "TEXAS ASSOCIATION OF CO", "vendor_truncated",
     )  # fmt: skip
+
+
+def flags_by_check(manifest):
+    return dict(
+        manifest.con.execute("SELECT check_number, flags FROM rows_final ORDER BY 1").fetchall()
+    )
+
+
+def test_failed_row_checks_are_added_to_flags_and_the_rows_stay(manifest):
+    stage(manifest, "f1", "text", [10001, 10002], vendor="ACME", flags="")
+    stage(manifest, "f2", "text", [10003], vendor="12345", flags="fiduciary_star")
+    manifest.con.execute("UPDATE rows_extracted SET payment_date = DATE '2999-01-01' "
+                         "WHERE check_number = '10002'")
+    manifest.con.execute("UPDATE rows_extracted SET check_number = 'x/9' "
+                         "WHERE check_number = '10003'")
+    s = finalize(manifest.con)
+    assert s["rows"] == 3
+    assert flags_by_check(manifest) == {
+        "10001": "",
+        "10002": "date_plausible",
+        "x/9": "fiduciary_star,check_number_pattern,vendor_present",
+    }
+
+
+def test_a_zero_amount_row_is_flagged_and_kept(manifest):
+    stage(manifest, "f1", "text", [10001])
+    manifest.con.execute("UPDATE rows_extracted SET amount = 0")
+    finalize(manifest.con)
+    assert flags_by_check(manifest) == {"10001": "amount_nonzero"}
+
+
+def test_a_negative_amount_is_not_a_failed_check(manifest):
+    stage(manifest, "f1", "text", [10001])
+    manifest.con.execute("UPDATE rows_extracted SET amount = -10")
+    finalize(manifest.con)
+    assert flags_by_check(manifest) == {"10001": ""}
+
+
+def test_check_flags_do_not_pile_up_on_a_second_run(manifest):
+    stage(manifest, "f1", "text", [10001])
+    manifest.con.execute("UPDATE rows_extracted SET amount = 0")
+    finalize(manifest.con)
+    finalize(manifest.con)
+    assert flags_by_check(manifest) == {"10001": "amount_nonzero"}
+    assert manifest.con.execute("SELECT flags FROM rows_extracted").fetchone() == ("",)
+
+
+def test_a_void_marked_vendor_and_its_plain_name_are_one_vendor(manifest):
+    from crp.match import match_vendors
+
+    stage(manifest, "f1", "text", [10001], vendor="BETA ELECTRIC")
+    stage(manifest, "f2", "text", [10002], vendor="BETA ELECTRIC VOID")
+    finalize(manifest.con)
+    match_vendors(manifest.con, 92, 80, "agency")
+    assert manifest.con.execute("SELECT count(*) FROM vendors").fetchone() == (1,)
+    raw = manifest.con.execute("SELECT vendor_name_raw FROM rows_final ORDER BY 1").fetchall()
+    assert raw == [("BETA ELECTRIC",), ("BETA ELECTRIC VOID",)]  # the raw name is kept
 
 
 def test_payee_kind_comes_from_the_rules_and_rows_stay(manifest):

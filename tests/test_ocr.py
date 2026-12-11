@@ -83,6 +83,43 @@ def test_text_pages_are_read_too_so_the_methods_can_be_compared(tmp_path):
     assert {r.page for r in result.rows} == {1, 2}
 
 
+MIXED_HEAD = [
+    "COUNTY OF EXAMPLE CHECK REGISTER",
+    fx.HEADER,
+    ("06/03/2024", "60001", "ALPHA PLUMBING", "$500.00"),
+    ("06/04/2024", "60002", "BETA ELECTRIC", "$1,200.00"),
+]
+MIXED_SCAN = [
+    "COUNTY OF EXAMPLE CHECK REGISTER",
+    fx.HEADER,
+    "06/05/2024 60003 GAMMA PAVING $2,000.00",
+    "06/06/2024 60004 DELTA SUPPLY COMPANY $75.50",
+]
+
+
+@pytest.mark.parametrize("total_on", ["scanned page", "text page"])
+def test_a_text_plus_scan_file_is_verified_by_the_ocr_read(manifest, tmp_path, total_on):
+    """Page 1 has a text layer, page 2 is a picture. Text reads page 1 only and is partial; OCR
+    reads both pages and reconciles with the printed total, so finalize takes it, verified
+    (decision 37), with no per-page mixing of methods."""
+    from crp.finalize import finalize
+
+    total = "Grand Total $3,775.50"
+    head = [*MIXED_HEAD, total] if total_on == "text page" else MIXED_HEAD
+    scan = fx.ScanPage([*MIXED_SCAN, total] if total_on == "scanned page" else MIXED_SCAN)
+    sha = add_file(manifest, tmp_path, "mixed.pdf", [head, scan])
+    run_text(manifest)
+    assert status(manifest, sha) == "partial"
+    assert count(manifest, "rows_extracted") == 2  # the two text rows
+    run_ocr(manifest)
+    assert status(manifest, sha, "ocr_status") == "done"
+    finalize(manifest.con)
+    got = manifest.con.execute(
+        "SELECT check_number, extract_method, final_status FROM rows_final ORDER BY 1"
+    ).fetchall()
+    assert got == [(c, "ocr", "verified") for c in ("60001", "60002", "60003", "60004")]
+
+
 def test_pages_option_reads_a_sample(tmp_path):
     result = ocr(tmp_path, [fx.ScanPage(fx.SCAN_LINES)] * 3, pages={2})
     assert {r.page for r in result.rows} == {2} and result.pages_extracted == 1

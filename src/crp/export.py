@@ -21,6 +21,7 @@ PAYMENTS = [
     ("payment_date", "DATE"),
     ("check_number", "STRING"),
     ("vendor_id", "STRING"),
+    ("vendor_scope", "STRING"),
     ("vendor_name_raw", "STRING"),
     ("vendor_name_norm", "STRING"),
     ("vendor_canonical", "STRING"),
@@ -89,7 +90,8 @@ DUCKDB_TYPES = {
 # What each table is read from. Column order and types are applied by select_sql.
 SOURCES = {
     "payments": """
-        (SELECT r.*, a.name AS agency_name, v.canonical_name AS vendor_canonical
+        (SELECT r.*, a.name AS agency_name, v.canonical_name AS vendor_canonical,
+                (SELECT value FROM pipeline_meta WHERE key = 'vendor_scope') AS vendor_scope
          FROM rows_final r
          LEFT JOIN agency_names a ON a.agency_id = r.agency_id
          LEFT JOIN vendors v ON v.vendor_id = r.vendor_id)
@@ -114,7 +116,7 @@ class ExportError(Exception):
 
 
 def check_ready(con: duckdb.DuckDBPyConnection) -> None:
-    """Raise ExportError unless rows_final has rows and every one has a vendor_id."""
+    """Raise ExportError unless rows_final has rows, every one has a vendor_id and match ran."""
     Staging(con)
     total, missing = con.execute(
         "SELECT count(*), count(*) FILTER (WHERE vendor_id IS NULL) FROM rows_final"
@@ -126,6 +128,15 @@ def check_ready(con: duckdb.DuckDBPyConnection) -> None:
             f"{missing} of {total} rows in rows_final have no vendor_id. "
             "Run `crp match` after `crp finalize`."
         )
+    if vendor_scope(con) is None:
+        raise ExportError("`crp match` has not recorded its scope. Run `crp match` again.")
+
+
+def vendor_scope(con: duckdb.DuckDBPyConnection) -> str | None:
+    """The scope (agency or global) of the last `crp match`, or None if it has not run."""
+    Staging(con)
+    row = con.execute("SELECT value FROM pipeline_meta WHERE key = 'vendor_scope'").fetchone()
+    return row[0] if row else None
 
 
 def select_sql(name: str, source: str) -> str:

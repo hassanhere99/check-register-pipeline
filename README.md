@@ -169,7 +169,7 @@ uv run crp agencies check            # agencies.csv against sources.csv and rows
 llm that is `done`, else the best of `suspect`, `partial`; `skipped`, `duplicate` and `failed`
 files add nothing) and writes one row per distinct payment to `rows_final` (decision 55). A row
 is `verified` when its file is `done` and the register printed a total, otherwise `unverified`.
-Which files hold a row stays in `row_sources`. It prints counts and totals by agency, status and
+A file with a text page and a scanned page is `partial` for the text method; the OCR method reads every page, so when its read is `done` that file is taken from OCR and can be `verified`. Which files hold a row stays in `row_sources`. It prints counts and totals by agency, status and
 `payee_kind`. `payee_kind` (vendor, payroll, tax_benefit, government) comes from the editable
 `payee_kinds.csv` (decision 63): payroll lines are tagged, never removed, so totals do not change.
 
@@ -198,7 +198,7 @@ uv run crp load
 
 | Table | One row per | Notes |
 | --- | --- | --- |
-| `payments` | distinct payment | `rows_final` as it is, plus `agency_name` and `vendor_canonical`. `n_sources` is the number of files that printed the payment, `final_status` is `verified` or `unverified`, `payee_kind` is vendor, payroll, tax_benefit or government. `amount` is exact (DECIMAL(18,2), BigQuery NUMERIC), never a float. |
+| `payments` | distinct payment | `rows_final` as it is, plus `agency_name`, `vendor_canonical` and `vendor_scope` (`agency` or `global`, the scope of the last `match`). `flags` is a comma-separated list: the extractor's (`vendor_truncated`, `fiduciary_star`, `image_page`) then the row checks the payment failed (`amount_nonzero`, `date_plausible`, `check_number_pattern`, `vendor_present`), empty if none; flagged rows are kept. `n_sources` is the number of files that printed the payment, `final_status` is `verified` or `unverified`, `payee_kind` is vendor, payroll, tax_benefit or government. `amount` is exact (DECIMAL(18,2), BigQuery NUMERIC), never a float. |
 | `payment_sources` | payment and file that printed it | `row_id`, `extract_method`, `source_sha256`, `page`, `url`. How to get from a payment to its PDF. |
 | `vendors` | vendor | `canonical_name`, `n_aliases`, `n_rows`, `total_amount`, `payee_kind`. |
 | `vendor_aliases` | name variant | `vendor_name_norm` to `vendor_id`, with `n_rows`. |
@@ -207,8 +207,8 @@ uv run crp load
 `payments` is not deduplicated again on export: a year-to-date register repeats earlier payments
 in every new file, and `finalize` has already made that one row per payment. A sum over
 `payments.amount` is the total of `rows_final`. A "vendors only" figure is
-`WHERE payee_kind = 'vendor'`. The key of `payments` is `(row_id, extract_method)`, the same as in `rows_final`. Export stops if any row has no `vendor_id` (run `match` after
-`finalize`). A CSV export replaces a Parquet one, and the reverse, so the two never mix.
+`WHERE payee_kind = 'vendor'`. The key of `payments` is `(row_id, extract_method)`, the same as in `rows_final`. Export stops if any row has no `vendor_id` or `match` has not recorded its scope (run `match` after
+`finalize`), and prints `vendor_scope=...`; `crp load` prints it too. A CSV export replaces a Parquet one, and the reverse, so the two never mix.
 
 **Query it locally.** `crp query file.sql` runs an SQL file with DuckDB over the export, with the
 five tables as views, and prints a table (`--limit`, default 25). The files in `sql/` use plain
@@ -265,6 +265,7 @@ against a real project.
   becomes rejects, not rows. Scanned pages need `--method ocr` or `llm`.
 - Two real payments with the same agency, check number, date, amount and vendor have one
   `row_id` and appear once (decision 23).
+- A file is read by one method. In a file that mixes text and scanned pages, an OCR misread on a text page makes the OCR read `suspect`, and the exact text rows are not used for that page.
 - The printed-total check can pass when two errors cancel out, and files with no passing method
   are still exported, marked `unverified`.
 - About 50 gold rows cannot give an accuracy figure worth quoting.

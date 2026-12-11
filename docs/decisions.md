@@ -602,7 +602,7 @@ Options considered:
 - Export `rows_final` as it is. `finalize` already writes one row per distinct payment (decision 55), and the files that printed it stay in `row_sources`.
 - Export one row per payment per file and let the reader dedupe: sums over the table would count a repeated payment once per file.
 
-Chosen: the second. `payments` has the columns of `rows_final` (`row_id`, `extract_method`, `agency_id`, `payment_date`, `check_number`, `vendor_name_raw`, `vendor_name_norm`, `amount`, `description`, `flags`, `account_number`, `account_name`, `fund`, `department`, `invoice_number`, `n_sources`, `first_source_sha256`, `final_status`, `vendor_id`, `payee_kind`) plus `agency_name` (from `agencies.csv`) and `vendor_canonical` (from `vendors`). The count of files is called `n_sources`, as in `rows_final`, and not renamed on export, so a name means one thing everywhere. `(row_id, extract_method)` is the key, as in `rows_final`. Nothing is dropped, so the total of `payments.amount` is the total of `rows_final.amount`, and every payee kind stays (decision 63): a "vendors only" figure is a filter on `payee_kind`, not a smaller table. The export stops with a message to run `crp match` if any row has no `vendor_id`, and when `rows_final` is empty. It also stops if a duplicate `vendor_id` in `vendors` would multiply rows in the join. Weak spot: two real payments with the same agency, check number, date, amount and vendor have one `row_id` (decision 23) and appear once.
+Chosen: the second. `payments` has the columns of `rows_final` (`row_id`, `extract_method`, `agency_id`, `payment_date`, `check_number`, `vendor_name_raw`, `vendor_name_norm`, `amount`, `description`, `flags`, `account_number`, `account_name`, `fund`, `department`, `invoice_number`, `n_sources`, `first_source_sha256`, `final_status`, `vendor_id`, `payee_kind`) plus `agency_name` (from `agencies.csv`), `vendor_canonical` (from `vendors`) and `vendor_scope` (the scope of the last `crp match`, decision 75; amended in PR 7). The count of files is called `n_sources`, as in `rows_final`, and not renamed on export, so a name means one thing everywhere. `(row_id, extract_method)` is the key, as in `rows_final`. Nothing is dropped, so the total of `payments.amount` is the total of `rows_final.amount`, and every payee kind stays (decision 63): a "vendors only" figure is a filter on `payee_kind`, not a smaller table. The export stops with a message to run `crp match` if any row has no `vendor_id` or `match` has not recorded its scope (amended in PR 7), and when `rows_final` is empty. It also stops if a duplicate `vendor_id` in `vendors` would multiply rows in the join. Weak spot: two real payments with the same agency, check number, date, amount and vendor have one `row_id` (decision 23) and appear once.
 
 ### 66. Parquet is the main output, CSV is optional, and the same SQL runs locally with DuckDB
 
@@ -667,3 +667,32 @@ Options considered:
 - Cluster by `vendor_canonical`: matches the cross-agency question, but it is long text and the id is the cleaner key.
 
 Chosen: `agency_id`, `vendor_id`. The questions this table exists for are "what did this agency pay" and "what did this agency pay this vendor". Clustering does not expire anything, so it is safe in the sandbox (decision 71). On a table this small the saving is probably too small to see in a dry run, so the benefit is not measured. The other four tables are small lookups and are neither partitioned nor clustered.
+
+## PR 7: fixes from the end-to-end smoke run
+
+### 73. Failed row checks go into `flags`, not a new column
+
+Options considered:
+- Leave the row checks of `crp validate` in `validation_results`: a person who only has the exported `payments` file cannot see that a row has a future date or a zero amount.
+- A new column `validation_flags`: keeps extractor flags and check names apart, but adds a second flag column to `rows_final`, `payments` and the BigQuery schema, and a reader has to look in both.
+- Append the names of the failed checks to `flags`, which is already a comma-separated list on `rows_final` and `payments`.
+
+Chosen: the third. `finalize` runs the row checks of `crp validate` (`amount_nonzero`, `date_plausible`, `check_number_pattern`, `vendor_present`, with the default rules: dates from 2000-01-01 to today) on every row it writes, and appends the names of the failed ones after the extractor's own flags (`vendor_truncated`, `fiduciary_star`, `image_page`), for example `fiduciary_star,date_plausible`. The names do not clash with the extractor's flags, so `flags` stays one list with one meaning: something about this row deserves a look. The row is always kept (decision 42), and no column is added, so the Parquet, CSV and BigQuery schemas are unchanged. `rows_extracted.flags` is not touched, so a second `finalize` does not pile names up. Known costs: `finalize` has no option for the date limits, and the checks run when `finalize` runs, not when `crp validate` does, so the two can disagree about "today" across days. A check number of one or two digits (`1`) fails `check_number_pattern`; the real registers here have none. On the 6,646 real payments no row fails a check.
+
+### 74. A trailing VOID or VOIDED is not part of the vendor name
+
+Options considered:
+- Do nothing: "BETA ELECTRIC VOID" (the reversal line a generic register prints under a payment) becomes a second vendor next to "BETA ELECTRIC", and the two can fall below the merge threshold.
+- Mark negative amounts as voids and drop the word at the same time: a negative amount is also a credit or a refund, and the data cannot tell them apart. Real voids are already `rows_rejected` (Cass `V` suffix, the model's void flag, decision 35), so a `rows_final.is_void` would be false for all of them.
+- Remove a trailing `VOID` or `VOIDED` in `normalize_vendor`, like a legal suffix.
+
+Chosen: the third, added to the suffix loop of decision 56. It comes off only from the end, so "VOID ACME" and "AVOIDANCE SERVICES" are unchanged, a name that is only "VOID" keeps it, and a cut name (`vendor_truncated`) is not touched. `vendor_name_raw` is never changed. Negative amounts are not treated as voids anywhere. Known cost: a real company whose name ends in VOID would lose the word.
+
+### 75. `crp match` records its scope and the export carries it
+
+Options considered:
+- Print the scope only: `crp match --scope global` and the default give different `vendor_id`s and `vendors`, and a Parquet file does not say which one built them.
+- A column on `rows_final`: set by `match`, but it is a property of the whole run, not of a row, and it is wiped by `finalize`.
+- A small key-value table `pipeline_meta`, written by `match` in the same transaction as the vendor tables. `export` adds its `vendor_scope` value to every row of `payments`.
+
+Chosen: the third. `finalize` deletes the key together with the vendor tables it described, so `export` stops with "`crp match` has not recorded its scope" when `match` has not run after the last `finalize`, and `crp export` prints `vendor_scope=...`. The column is a STRING, `agency` or `global`, in Parquet, CSV and the BigQuery schema. `crp load` prints the same line, because it exports first. A database matched before this change has no scope: run `crp match` again.

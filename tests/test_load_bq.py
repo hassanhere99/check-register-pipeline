@@ -279,7 +279,8 @@ def test_cli_load_without_project_fails_before_any_client(tmp_path, monkeypatch)
     seed_db(tmp_path, monkeypatch)
     monkeypatch.delenv("GCP_PROJECT", raising=False)
     monkeypatch.setattr("crp.load_bq.make_client", lambda p: pytest.fail("client was created"))
-    assert CliRunner().invoke(app, ["load"]).exit_code == 2
+    out = CliRunner().invoke(app, ["load"])
+    assert out.exit_code == 2 and "in .env or as an environment variable" in out.output
 
 
 def test_cli_load_without_the_extra_exits_1_with_the_hint(tmp_path, monkeypatch):
