@@ -1,0 +1,12 @@
+.git
+.venv
+data/
+.env
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+*.duckdb
+*.duckdb.wal
+.DS_Store
+.pr/

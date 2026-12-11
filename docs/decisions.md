@@ -696,3 +696,32 @@ Options considered:
 - A small key-value table `pipeline_meta`, written by `match` in the same transaction as the vendor tables. `export` adds its `vendor_scope` value to every row of `payments`.
 
 Chosen: the third. `finalize` deletes the key together with the vendor tables it described, so `export` stops with "`crp match` has not recorded its scope" when `match` has not run after the last `finalize`, and `crp export` prints `vendor_scope=...`. The column is a STRING, `agency` or `global`, in Parquet, CSV and the BigQuery schema. `crp load` prints the same line, because it exports first. A database matched before this change has no scope: run `crp match` again.
+
+## Docker and system tools
+
+### 76. Docker is the recommended way to run the pipeline
+
+Options considered:
+- Native only: the README lists `poppler` and `tesseract`, but they are not Python packages. A missing `pdftotext` or `pdftoppm` shows up late, as skipped tests or a failed command.
+- A devcontainer or a Makefile around `uv`: ties the setup to an editor or to a shell.
+- A Dockerfile and a compose file. The image carries Python 3.13, `poppler-utils`, `tesseract-ocr` (English) and the locked dependencies (`uv sync --frozen --all-extras --no-dev`, uv copied from its official image at a pinned version). `docker compose run --rm crp <command>` runs the CLI from `/app/work`, where `./data`, `.env`, `sources.csv`, `agencies.csv`, `payee_kinds.csv` and `sql/` are bind-mounted, so the CWD-relative paths and all state stay on the host. A `test` service runs ruff and pytest in a target with the dev group.
+
+Chosen: the third, and the native route stays documented. The virtualenv is in `/opt/venv`, outside the mounts, and the container runs as a non-root user (`CRP_UID`/`CRP_GID`, default 1000). No architecture is hardcoded.
+
+### 77. Ollama stays on the host, reached as `host.docker.internal`
+
+Options considered:
+- Ollama in a second container: no GPU or Metal on a Mac, a second copy of the models, and a slow CPU-only run.
+- `network_mode: host`: does not work on Docker Desktop for Mac, where the container sits in a VM.
+- The container uses `http://host.docker.internal:11434`, with `extra_hosts: host.docker.internal:host-gateway` for Linux.
+
+Chosen: the third. Real environment variables beat `.env` (`load_env` uses `setdefault`), so a fixed default in compose would override a `LLM_BASE_URL` in `.env` and would break the `anthropic` and `openai` providers. The default is therefore applied by `docker/entrypoint.sh`, only when the provider is `ollama` and `LLM_BASE_URL` is empty; compose passes both variables through from the shell or from `.env` and the entrypoint treats empty as unset.
+
+### 78. `crp gold check` fails loudly without `pdftotext`
+
+Options considered:
+- Keep passing: the comparison with the printed per-check totals is skipped without a word, and a gold set that does not add up looks verified.
+- Fail with exit 1: the same code as a real disagreement.
+- Print a warning with the install hint and exit 2 (an unusable environment, like a missing gold file), unless `--no-totals` says the comparison is not wanted.
+
+Chosen: the third. The per-page lines are still printed. `crp gold draft` already stopped; its message now gives the install hint (`brew install poppler`, `apt install poppler-utils`, or Docker). The tests that read a real page with `pdftotext` are skipped when it is missing, like the OCR tests without `tesseract`.
