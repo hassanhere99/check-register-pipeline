@@ -49,9 +49,32 @@ def test_payments_are_rows_final_with_no_further_dedupe(manifest, tmp_path):
 def test_payments_columns_come_from_rows_final(manifest):
     Staging(manifest.con)
     rows_final = {r[0] for r in manifest.con.execute("DESCRIBE rows_final").fetchall()}
-    # (the export adds agency_name and vendor_canonical, and drops nothing)
+    # (the export adds agency_name, vendor_canonical and vendor_scope, and drops nothing)
     payments = {c for c, _ in TABLES["payments"]}
-    assert rows_final <= payments and payments - rows_final == {"agency_name", "vendor_canonical"}
+    assert rows_final <= payments
+    assert payments - rows_final == {"agency_name", "vendor_canonical", "vendor_scope"}
+
+
+def test_flags_and_the_match_scope_reach_the_payments_file(manifest, tmp_path):
+    stage(manifest, "f1", "text", [10001], vendor="ACME PAVING")
+    stage(manifest, "f2", "text", [10002], vendor="ACME PAVING", flags="fiduciary_star")
+    manifest.con.execute("UPDATE rows_extracted SET payment_date = DATE '2999-01-01' "
+                         "WHERE check_number = '10002'")  # a date in the future
+    finalize(manifest.con)
+    match_vendors(manifest.con, 92, 80, "global")
+    files = export_all(manifest.con, tmp_path, NAMES)
+    got = duckdb.sql(
+        f"SELECT check_number, flags, vendor_scope FROM '{files['payments'][0]}' ORDER BY 1"
+    ).fetchall()
+    assert got == [("10001", "", "global"), ("10002", "fiduciary_star,date_plausible", "global")]
+
+
+def test_finalize_forgets_the_scope_and_export_wants_match_again(manifest, tmp_path):
+    build(manifest)
+    finalize(manifest.con)  # rows_final is rebuilt, the vendor tables are empty again
+    manifest.con.execute("UPDATE rows_final SET vendor_id = 'v1'")  # as if only the ids survived
+    with pytest.raises(ExportError, match="not recorded its scope"):
+        export_all(manifest.con, tmp_path, NAMES)
 
 
 def test_payment_sources_trace_each_payment_to_its_files(manifest, tmp_path):
@@ -157,6 +180,7 @@ def test_cli_export_defaults_to_parquet(tmp_path, monkeypatch):
     out = CliRunner().invoke(app, ["export"])
     assert out.exit_code == 0, out.output
     assert "payments.parquet: 4 rows" in out.output
+    assert "vendor_scope=agency" in out.output
     assert (tmp_path / "data/export/vendor_review_pairs.parquet").exists()
 
 

@@ -58,6 +58,11 @@ def check_row(r: dict, rules: Rules, today: date) -> list[tuple[str, bool, str]]
     ]
 
 
+def failed_row_checks(r: dict, rules: Rules, today: date) -> list[str]:
+    """Names of the row checks this payment fails, in the order of check_row. Empty if clean."""
+    return [name for name, ok, _ in check_row(r, rules, today) if not ok]
+
+
 def check_order(check_numbers: list[str], rules: Rules) -> tuple[str, bool, str] | None:
     """check_numbers in file order. None when there are too few numeric ones to say anything."""
     numbers = [int(c) for c in check_numbers if c.isdigit()]

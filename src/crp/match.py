@@ -291,6 +291,11 @@ def match_vendors(
             [scope, GLOBAL],
         )
         con.execute("DROP TABLE vendor_map")
+        con.execute(
+            "INSERT INTO pipeline_meta VALUES ('vendor_scope', ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [scope],
+        )
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")

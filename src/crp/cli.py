@@ -11,7 +11,7 @@ from crp import load_bq
 from crp.agencies import check_agencies, final_agency_ids, read_agencies
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
-from crp.export import FORMATS, ExportError, export_all
+from crp.export import FORMATS, ExportError, export_all, vendor_scope
 from crp.extract.layouts import GENERIC, LAYOUTS
 from crp.extract.runner import run_text
 from crp.finalize import finalize as finalize_rows
@@ -363,7 +363,9 @@ def _export(settings, fmt: str = "parquet") -> dict:
     names = {a["agency_id"]: a["name"] for a in read_agencies(settings.agencies_csv)}
     manifest = Manifest(settings.db_path)
     try:
-        return export_all(manifest.con, settings.export_dir, names, fmt)
+        files = export_all(manifest.con, settings.export_dir, names, fmt)
+        typer.echo(f"vendor_scope={vendor_scope(manifest.con)} (the scope `crp match` used)")
+        return files
     except ExportError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2) from None
@@ -422,7 +424,7 @@ def load(
             typer.echo(line)
         return
     if not settings.gcp_project:
-        typer.echo("Set GCP_PROJECT in .env.", err=True)
+        typer.echo("Set GCP_PROJECT in .env or as an environment variable.", err=True)
         raise typer.Exit(2)
     if settings.bq_partitioning == "month":
         typer.echo(f"WARNING {load_bq.PARTITION_WARNING}", err=True)
