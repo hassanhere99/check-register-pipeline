@@ -396,3 +396,104 @@ Options considered:
 - Add `page` and `seq` (the index of the row in that file's output, from 0) to `row_sources`, which is already one row per file and payment.
 
 Chosen: the third. A payment found in two files has a page and a position in each. Links made before this PR get their page and a NULL seq (order unknown), and validation skips order for such a file. The migrations are `ALTER ... IF NOT EXISTS`, so a database from PR 2 opens as it is. `file_extracts.pages_extracted` says how many pages a method read; `ocr_pages`, `llm_calls` and `validation_results` are the three new tables.
+
+## PR 4: evaluation
+
+### 44. Scope: gold pages, processed by the method, latest run of each file
+
+Options considered:
+- Compare every extracted row with the gold rows: a method that read 600 pages would score a precision of 3% when 17 pages are labelled.
+- Compare per file: a labelled file has unlabelled pages.
+- Compare only the (file, page) pairs in `gold_rows.csv` that a method actually processed, resolved per method.
+
+Chosen: the third. A page is labelled completely or not at all, so every extracted row on a gold page is matched or a real extra. Rows are read from `row_sources` (decision 43) joined to `rows_extracted` on row id and method, with that link's own page and `seq`, so a payment repeated in two files is found in each. Links with no page (made before PR 3) are skipped and counted in the output. What "processed" means: text records files, not pages, so every page of a processed file counts, except that in a `partial` text file a page with no rows is reported as unread (left for OCR), not as missed; `ocr` is the pages in `ocr_pages`; `llm` is the pages present in `llm_calls` for the latest `run_id` of each file, because an earlier run's rows were replaced and its pages no longer have rows. Gold pages in a file the method never ran on are listed, not scored. The table shows `gold_pages` and `pages` side by side.
+
+### 45. Matching: two steps, vendor-ordered exact, a stricter fallback, strict recall
+
+Options considered:
+- Exact match on (date, check number, amount) only: one misread digit becomes one missing and one extra row, and nothing says which field was wrong.
+- Optimal assignment over a similarity score: finds the best global pairing, needs a scipy-sized dependency and is harder to explain.
+- Greedy and one to one in two steps.
+
+Chosen: the third. Step 1: same date, check number and amount; candidate pairs are taken most similar vendor first, so two identical keys with different vendors (Cass fund splits, Potter detail lines) cannot swap vendors. Step 2, for what is left: the date or the amount must agree and the check number must agree (when printed) or the vendor similarity (rapidfuzz ratio on whitespace and case normalised names) must be at least 80. Date plus amount alone no longer pairs two rows: on a register where several payments share a date and an amount, that pairing makes an unrelated row look like a misread one. Best pairs first (more agreeing fields, then similarity). The table reports recall (a row was found), strict recall (a row was found with all four fields right), precision, per-field accuracy, and the counts of missing and extra rows. Pairs made in step 2 are counted (`fallback_matched`). The 80 threshold is still a guess; every pair is in the mismatch CSV to check by eye.
+
+### 46. Amounts must be exactly equal
+
+Options considered:
+- A tolerance (a cent or 0.1%): hides the small errors worth finding, such as one wrong digit.
+- Compare as float: never.
+- Decimal equality, no tolerance.
+
+Chosen: the third. Gold amounts are typed with at most 2 decimals and extracted amounts are `DECIMAL(18,2)`. The gold loader rejects `$`, commas, parentheses, a trailing minus, NaN and Infinity with the line number and what to write instead. Check numbers are compared as strings, so `00123` and `123` differ; the mismatch is labelled `check_number_leading_zero_only` and tallied apart, because spreadsheets drop leading zeros and the gold file is the likelier culprit. Dates are compared as dates and must be written `YYYY-MM-DD`.
+
+### 47. Cost: `cost_usd` or tokens times price, seconds for local models, latest run, chunks summed
+
+Options considered:
+- Convert everything to dollars: OCR and local models cost electricity and time, not API money, and an invented hourly rate looks precise and is not.
+- Report only the LLM cost: leaves the comparison blank.
+- Each method in its own unit, labelled in `cost_unit`.
+
+Chosen: the third. LLM, per page: the sum over every chunk (call) of the latest run of that file (a `--force` re-run does not double a page). A call's dollars are its `cost_usd` when set, else `input_tokens` and `output_tokens` times the `.env` prices (decision 41) when both tokens and both prices exist. If every call has a dollar figure the cell is USD per page; if any call has none (local models, NULL tokens after an error, no prices) the cell is latency seconds per page and a separate column gives tokens per page, instead of "price not set". The provider and model of the latest run are shown. A separate line, "LLM spend on gold pages", totals every call of every run, errors included, because that is what was paid. OCR is `ocr_seconds` per page. Text is "~0, compute only". Costs are measured on gold pages, a sample of the layout.
+
+### 48. The tiered estimate is file-level, from the quality gate
+
+Options considered:
+- Page-level: a page "fails" if a row check failed (the first version). The pipeline cannot route a page: the gate (decision 32) decides per file, and the LLM runner takes files.
+- Run the router for real and score it: another mode to build, and the gold set is too small to tell it from an estimate.
+- Estimate from existing results with the gate's own rule: files whose `extract_status` is `partial`, `suspect` or `failed` go to the LLM, the rest stay text.
+
+Chosen: the third. The routed share is counted over the whole corpus from `file_extracts.pages` joined to the file status (skipped and duplicate files are not part of it), so it needs no gold. Cost per page = routed share of pages times the LLM cost per page (dollars or seconds, as in decision 47). Accuracy uses the gold pages only: text rows for gold pages of files the gate passes, llm rows for gold pages of routed files; routed gold pages with no llm run are listed and not scored. The estimate cannot see silent errors in files with status `done`; those are exactly what the gold pages are for, so its recall is read next to the text row's, and the output says so.
+
+### 49. Gold size and strategy: about 17 pages, 400 to 600 rows, chosen from a plan
+
+Options considered:
+- Label whole registers (thousands of rows): a better estimate, days of typing by one person, with typing errors of its own.
+- About 50 rows chosen by hand (the first version).
+- About 17 pages chosen to cover the hard cases of both layouts and several months, with a draft helper (decision 53) doing the first pass.
+
+Chosen: the third, listed in `data/gold/pages_plan.csv` with the reason for each page (picked from the real files and checked with `pdftotext`: Potter fund splits, a check across a page break, the last page with rows, the wire section, the letter-spaced vendor; Cass pages from six months, void-heavy pages, repeated identical lines, vendors cut at 23 characters, amounts of 1,000 or more, the last page with rows). Fifty rows was too few: on one or two pages a result such as 96% is consistent with a true value anywhere from about 86% to 99%, every Cass page shares one layout so the rows are not independent, and a method that fails on a layout feature (voids, fund splits) could simply not be on the sampled pages. 400 to 600 rows from 17 pages still does not give the error rate of the dataset: hard pages are over-represented on purpose, there are two agencies, and rows on one page are correlated. Read the table as "this method fails on these kinds of pages". A random sample per agency, kept apart from the hard-case set, would be needed for a number worth quoting. A page of totals only (the Cass TOTAL block, Potter's last page) has no payment rows and cannot be a gold page.
+
+### 50. Void convention in gold: the printed amount, positive, `void` in notes
+
+Options considered:
+- Negative amounts for voids (the first version): the register prints them positive, with a `V` after the check number, so the gold file would not match the PDF.
+- Leave voids out of gold: then a page is not completely labelled, and extra rows cannot be told from voids.
+- Copy the amount as printed and put `void` in notes.
+
+Chosen: the third. Void lines are not payments (decision 35: they are in `rows_rejected` with a void reason), so gold void rows are left out of recall and precision, but they still make the page a labelled page, and are scored apart: `gold_voids` against the void lines the method set aside on those pages (`found_voids`), as counts. The draft helper marks a check with a `V` suffix `void`.
+
+### 51. Truncated vendors are compared with the start of the gold name
+
+Options considered:
+- Compare full strings: every Cass vendor longer than 23 characters is a mismatch, which measures the register, not the extractor.
+- Ask the gold typist to cut names at 23 characters: error-prone, and hides what the PDF shows.
+- Copy the vendor as printed; when the extracted row has the `vendor_truncated` flag, compare it with the first `len(found)` characters of the gold name.
+
+Chosen: the third. Cass cuts the vendor in the PDF itself (`AMERICAN FIRE PROTECTIO`), so for Cass the printed and extracted names agree anyway; the rule protects the case where the extractor flags a cut and gold holds the longer name. A row without the flag is still compared in full. Whitespace and case stay the only normalisation.
+
+### 52. Duplicate and skipped files
+
+Options considered:
+- Score every gold page against its own file's rows: a duplicate file has no rows (decision 31), so every page would be missed.
+- Refuse gold in such files.
+- A duplicate is read through the file it duplicates (`file_extracts.duplicate_of`); a `skipped` file is reported as "not scored".
+
+Chosen: the third, with a warning for each gold page in a skipped or duplicate file, and for a page past the end of the file. The Cass Raw registers are `skipped` on purpose and have no extraction to compare. In the real data the 05.2026 Claims List is a duplicate of a file that sits under a URL called "Raw Check Register" but has the Claims layout; label the canonical file.
+
+### 53. The gold draft comes from raw `pdftotext`, never from our parser; UNVERIFIED rows are refused
+
+Options considered:
+- Pre-fill gold from the extractor's output: fast, and a gold set that measures whether the extractor agrees with itself.
+- No help: 400 to 600 rows typed by hand with typos.
+- A draft from raw `pdftotext -layout` with a small regex of its own (a date, a check-like number next to it, the last money amount, the first text column as vendor), every row marked `UNVERIFIED`, every payment-looking line that does not fit written with blank fields and `UNVERIFIED unparsed:<line>`.
+
+Chosen: the third. `crp.gold` and `crp.evaluate` do not import `crp.extract` (a test checks it), and `crp eval` and `crp gold check` refuse a gold file with an `UNVERIFIED` row, so the draft cannot become gold unread. The draft still reads the PDF's text layer, like the text method, so a text-layer fault (a missing glyph) would be copied into both; scanned pages have no draft. `crp gold check` prints per page the row count and the sum, and, where the page prints "Total - Wire / Check # N (k detail records) X" (Potter), whether the gold rows of each check add up; a check that continues on another page is reported as spanning pages and not compared.
+
+### 54. Letter-spaced single letters are one word
+
+Options considered:
+- Leave `T C S D U` as extracted: the real Potter register prints it so, and gold typed as `TCSDU` would mismatch (17 rows).
+- A text rule (a regex that removes single spaces between capitals): merges `A B C SUPPLY` and `J K SMITH`.
+- A position rule on the words of a line: a run of at least 4 one-letter words, the same font size, each gap at most 0.3 em and all gaps equal within 0.1 em, becomes one word.
+
+Chosen: the third, in `page_lines`. In the real file the gaps inside `T C S D U` are 1.8 points at 8 point type, the width of an ordinary space in that font, and every space in the PDF is a no-break space, so no gap rule can tell the run from words by width alone: the run length and evenness are what separate it. Three or fewer letters (`J K SMITH`, `A B C SUPPLY`) are never joined, and neither are digits or runs with a wide or uneven gap. A real register with four or more evenly spaced single-letter words would be joined wrongly; no such line is in the real data. Only the vendor, and so the `row_id` (decision 23), of the 17 TCSDU rows of the Potter file change (5 on page 3, 12 on page 4); row counts, rejects, statuses and every file total stay the same. The OCR method has its own word assembly and is not changed.

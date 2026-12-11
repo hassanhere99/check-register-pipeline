@@ -104,20 +104,29 @@ part of the status of each file (decision 32).
 uv run crp eval                                   # every method, data/gold/gold_rows.csv
 uv run crp eval --method text --method llm
 uv run crp eval --gold path/to/other_gold.csv
+uv run crp gold draft --file <sha or prefix> --page 3 --page 9
+uv run crp gold check
 ```
 
-It compares each method with a hand-typed gold set, only on the pages that appear in that set.
-The table is printed and also written to `data/eval/eval_<timestamp>.csv`. Every disagreement
-(missing row, extra row, wrong field) goes to `data/eval/mismatches_<timestamp>.csv`. Below the
-table is a tiered estimate ("text first, LLM only for pages that fail validation"), based on the
-gold pages only. Cost per page needs `LLM_PRICE_IN_PER_MTOK` and `LLM_PRICE_OUT_PER_MTOK` in `.env`.
+`crp eval` compares each method with a hand-typed gold set, only on the pages that appear in it
+and that the method actually processed (decision 44). The table is printed and written to
+`data/eval/eval_<timestamp>.csv`; every disagreement (missing row, extra row, wrong field) goes
+to `data/eval/mismatches_<timestamp>.csv`. Columns: recall (found), strict recall (all four
+fields right), precision, per-field accuracy, voids (scored apart), and a cost per page in the
+unit each method really uses (decision 47: dollars from `cost_usd` or tokens times the prices in
+`.env`; seconds for local models with no prices; seconds for OCR). Under the table: files that
+were skipped, duplicates, unread pages, and the tiered estimate (decision 48): files whose text
+status is partial, suspect or failed go to the LLM, the rest stay text, with the routed share of
+pages taken from the whole corpus and accuracy from the gold pages.
 
-To build the gold set (details in `data/gold/README.md`):
+To build the gold set (details in `data/gold/README.md`, plan in `data/gold/pages_plan.csv`):
 
-1. Run the methods you want to compare first: `crp extract --method text`, `ocr`, `llm`, then
-   `crp validate`.
-2. Open real PDFs from `data/raw/` and add rows to `data/gold/gold_rows.csv`. Label every payment
-   line on a page, or none of it.
-3. Copy values exactly as printed, amounts with 2 decimals, negative for voids.
-4. Include hard cases on purpose: a scan, a wrapped vendor, a page break, a void.
+1. Run `crp extract --method text` (and `ocr` / `llm` if you compare them), then `crp validate`.
+2. `crp gold draft` pre-fills a CSV per page from raw `pdftotext`, never from our parser
+   (decision 53). Check every field against the PDF, fix it, remove `UNVERIFIED`, and append the
+   rows to `data/gold/gold_rows.csv`. Label every payment line on a page, or none of it.
+3. Copy values exactly as printed (Cass cuts vendors at 23 characters, copy the cut), amounts
+   with 2 decimals. A void is the printed amount with `void` in notes (decision 50).
+4. `crp gold check` lists bad lines and, where the page prints a total under each check
+   (Potter), whether your rows add up to it.
 5. Run `crp eval`, then read the mismatch CSV against the PDF before changing any code.
