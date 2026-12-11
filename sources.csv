@@ -1,6 +1,6 @@
-agency_id,agency_name,state,url,expected_format,verified,file_hosts
-stlps_mo,St. Louis Public Schools,MO,https://www.slps.org/cms/lib/MO01001157/Centricity/Domain/10/CHECK%20REGISTER%20SEPTEMBER%202025.pdf,pdf_text,no,
-potter_tx,Potter County,TX,https://newtools.cira.state.tx.us/upload/page/7392/docs/Financials/CheckReg/2020/24-CCt%20Check%20Register%20for%20September%2028%202020.pdf,pdf_text,no,
-dallas_tx,Dallas County,TX,https://www.dallascounty.org/departments/auditor/PaymentRegisterMonthly.php,html_index,no,
-richland_sc,Richland County,SC,https://richlandcountysc.gov/Government/Departments/Business-Operations/Finance/Accounts-Payable-Check-Register,html_index,no,
-cass_tx,Cass County,TX,https://newtools.cira.state.tx.us/page/cass.CheckRegisters,html_index,no,
+agency_id,agency_name,state,url,expected_format,verified,file_hosts,layout
+stlps_mo,St. Louis Public Schools,MO,https://www.slps.org/cms/lib/MO01001157/Centricity/Domain/10/CHECK%20REGISTER%20SEPTEMBER%202025.pdf,pdf_text,no,,
+potter_tx,Potter County,TX,https://newtools.cira.state.tx.us/upload/page/7392/docs/Financials/CheckReg/2020/24-CCt%20Check%20Register%20for%20September%2028%202020.pdf,pdf_text,no,,
+dallas_tx,Dallas County,TX,https://www.dallascounty.org/departments/auditor/PaymentRegisterMonthly.php,html_index,no,,
+richland_sc,Richland County,SC,https://richlandcountysc.gov/Government/Departments/Business-Operations/Finance/Accounts-Payable-Check-Register,html_index,no,,
+cass_tx,Cass County,TX,https://newtools.cira.state.tx.us/page/cass.CheckRegisters,html_index,no,,
