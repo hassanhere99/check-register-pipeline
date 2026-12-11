@@ -4,7 +4,6 @@ from decimal import Decimal
 import pdfplumber
 import pytest
 from fixtures import make_pdfs as fx
-from fixtures.helpers import add_file, count, status
 
 from crp.extract.runner import run_text
 from crp.extract.text_pdf import FileResult, extract_pdf, is_scanned, parse_money, parse_page_text
@@ -137,6 +136,24 @@ def test_identical_payments_in_one_file_are_both_kept(tmp_path):
 # ---- staging, manifest status, overlap -----------------------------------------------------
 
 
+def add_file(manifest, tmp_path, name, pages, url="http://x/register.pdf", agency="a1"):
+    path = fx.write_pdf(tmp_path / name, pages)
+    manifest.add(
+        url=url, agency_id=agency, sha256="sha-" + name, content_type="pdf",
+        size_bytes=1, etag=None, last_modified=None, raw_path=path,
+    )  # fmt: skip
+    return "sha-" + name
+
+
+def count(manifest, table):
+    return manifest.con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+def status(manifest, sha):
+    sql = "SELECT extract_status FROM files WHERE sha256 = ?"
+    return manifest.con.execute(sql, [sha]).fetchone()[0]
+
+
 def test_run_stages_rows_and_sets_status(manifest, tmp_path):
     clean = add_file(manifest, tmp_path, "clean.pdf", fx.CLEAN, url="http://x/1.pdf")
     scanned = add_file(manifest, tmp_path, "scan.pdf", fx.SCANNED, url="http://x/2.pdf")
@@ -149,16 +166,6 @@ def test_run_stages_rows_and_sets_status(manifest, tmp_path):
         "SELECT amount FROM rows_extracted WHERE check_number = '10236'"
     ).fetchone()[0]
     assert amount == D("125000.00")
-
-
-def test_pages_read_are_listed_by_number(manifest, tmp_path):
-    scanned = add_file(manifest, tmp_path, "scan.pdf", fx.SCANNED)
-    run_text(manifest)
-    got = manifest.con.execute(
-        "SELECT page FROM file_pages WHERE source_sha256 = ? AND extract_method = 'text'",
-        [scanned],
-    ).fetchall()
-    assert got == [(1,)]  # page 2 is the scan, text skipped it
 
 
 def test_printed_total_is_kept_per_file(manifest, tmp_path):

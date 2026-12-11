@@ -28,7 +28,12 @@ CREATE TABLE IF NOT EXISTS files (
 """
 
 
-STATUS_COLUMNS = ("extract_status", "ocr_status", "llm_status")
+# status column -> the column that says why. One pair per extraction method.
+REASON_COLUMNS = {
+    "extract_status": "extract_reason",
+    "ocr_status": "ocr_reason",
+    "llm_status": "llm_reason",
+}
 
 
 @dataclass
@@ -45,6 +50,9 @@ class Manifest:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self.con = duckdb.connect(str(db_path))
         self.con.execute(SCHEMA)
+        # Why a status is what it is (suspect, skipped, failed, duplicate, partial).
+        for column in REASON_COLUMNS.values():
+            self.con.execute(f"ALTER TABLE files ADD COLUMN IF NOT EXISTS {column} VARCHAR")
 
     def has(self, url: str, sha256: str) -> bool:
         row = self.con.execute(
@@ -88,19 +96,36 @@ class Manifest:
         return True
 
     def files_to_extract(
-        self, agency_id: str | None, force: bool, status_column: str = "extract_status"
+        self,
+        agency_id: str | None,
+        force: bool,
+        retry_failed: bool = False,
+        status_col: str = "extract_status",
+        only_suspect: bool = False,
     ) -> list[FileRow]:
-        """PDFs whose status column is still empty (all PDFs with force), oldest first.
+        """PDFs whose status in status_col asks for work, oldest first.
 
-        status_column is extract_status, ocr_status or llm_status, one per method.
+        force: every PDF. retry_failed: only those whose status is failed or suspect.
+        Otherwise: those with no status yet. For the ocr and llm columns, files the text method
+        skipped or found to be duplicates are never offered, and only_suspect keeps just the
+        files whose text status is partial, suspect or failed (the ones a fallback can help).
         """
-        assert status_column in STATUS_COLUMNS
+        if status_col not in REASON_COLUMNS:
+            raise ValueError(f"unknown status column {status_col!r}")
         sql = (
             "SELECT url, agency_id, sha256, raw_path FROM files WHERE content_type_detected = 'pdf'"
         )
         params: list[str] = []
-        if not force:
-            sql += f" AND {status_column} IS NULL"
+        if status_col != "extract_status":
+            sql += " AND (extract_status IS NULL OR extract_status NOT IN ('skipped', 'duplicate'))"
+        if only_suspect:
+            sql += " AND extract_status IN ('partial', 'suspect', 'failed')"
+        if force:
+            pass
+        elif retry_failed:
+            sql += f" AND {status_col} IN ('failed', 'suspect')"
+        else:
+            sql += f" AND {status_col} IS NULL"
         if agency_id:
             sql += " AND agency_id = ?"
             params.append(agency_id)
@@ -108,15 +133,16 @@ class Manifest:
         return [FileRow(*r) for r in rows]
 
     def set_status(
-        self, url: str, sha256: str, status: str, column: str = "extract_status"
+        self, url: str, sha256: str, column: str, status: str, reason: str | None = None
     ) -> None:
-        assert column in STATUS_COLUMNS
+        """Set one method's status and its reason (extract_status, ocr_status or llm_status)."""
+        if column not in REASON_COLUMNS:
+            raise ValueError(f"unknown status column {column!r}")
         self.con.execute(
-            f"UPDATE files SET {column} = ? WHERE url = ? AND sha256 = ?", [status, url, sha256]
+            f"UPDATE files SET {column} = ?, {REASON_COLUMNS[column]} = ? "
+            "WHERE url = ? AND sha256 = ?",
+            [status, reason, url, sha256],
         )
-
-    def set_extract_status(self, url: str, sha256: str, status: str) -> None:
-        self.set_status(url, sha256, status, "extract_status")
 
     def close(self) -> None:
         self.con.close()

@@ -21,13 +21,6 @@ from crp.standardize import normalize_vendor
         ("Dell Marketing L.P.", "DELL MARKETING"),
         ("Jones Law PLLC", "JONES LAW"),
         ("Foo-Bar/Baz", "FOO BAR BAZ"),
-        ("BETA ELECTRIC VOID", "BETA ELECTRIC"),
-        ("Beta Electric (Void)", "BETA ELECTRIC"),
-        ("BETA ELECTRIC VOIDED", "BETA ELECTRIC"),
-        ("BETA ELECTRIC LLC VOID", "BETA ELECTRIC"),
-        ("VOID BETA ELECTRIC", "VOID BETA ELECTRIC"),  # only a trailing VOID is a marker
-        ("VOID", "VOID"),  # nothing left otherwise
-        ("AVOID CO", "AVOID"),  # a word that contains void is not the token
     ],
 )
 def test_normalize(raw, expected):
@@ -49,22 +42,27 @@ def test_empty_stays_empty():
     assert normalize_vendor("...") == ""
 
 
-def test_void_names_match_the_plain_name():
-    assert normalize_vendor("BETA ELECTRIC VOID") == normalize_vendor("BETA ELECTRIC")
+def test_na_is_a_bank_suffix():
+    assert normalize_vendor("Wells Fargo Bank, N.A.") == "WELLS FARGO BANK"
+    assert normalize_vendor("TEXANA BANK NA") == "TEXANA BANK"
+    assert normalize_vendor("NA") == "NA"  # a name that is only a suffix is kept
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        ("BETA ELECTRIC VOID", True),
-        ("Beta Electric - VOIDED", True),
-        ("BETA ELECTRIC", False),
-        ("VOID BETA ELECTRIC", False),
-        ("AVOID", False),
-        ("", False),
-    ],
-)
-def test_has_void_token(raw, expected):
-    from crp.standardize import has_void_token
+def test_a_cut_name_keeps_its_last_fragment():
+    flag = "vendor_truncated"
+    # "CO" here is the start of COUNTIES, not a suffix.
+    assert normalize_vendor("TEXAS ASSOCIATION OF CO", flag) == "TEXAS ASSOCIATION OF CO"
+    assert normalize_vendor("TEXAS ASSOCIATION OF CO") == "TEXAS ASSOCIATION OF"  # uncut: stripped
+    # No abbreviation expansion: the name would grow past the cut and stop being a prefix.
+    assert normalize_vendor("TEXAS DEPT OF STATE HEA", flag) == "TEXAS DEPT OF STATE HEA"
+    assert normalize_vendor("TEXAS DEPT OF STATE HEALTH") == "TEXAS DEPARTMENT OF STATE HEALTH"
 
-    assert has_void_token(raw) is expected
+
+def test_a_cut_name_still_gets_case_and_punctuation_steps():
+    assert normalize_vendor("o'brien & s", "x,vendor_truncated") == "OBRIEN AND S"
+
+
+def test_other_flags_do_not_count_as_cut():
+    assert normalize_vendor("ACME INC", "fiduciary_star") == "ACME"
+    assert normalize_vendor("ACME INC", "") == "ACME"
+    assert normalize_vendor("ACME INC", None) == "ACME"

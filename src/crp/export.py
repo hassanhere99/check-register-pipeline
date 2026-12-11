@@ -1,60 +1,111 @@
-"""Build the load set and write it to Parquet (decisions 45, 46).
+"""Write the final tables to files: Parquet (default) or CSV (decisions 65 to 67).
 
-The column lists below are the one place the BigQuery types are written down. export.py casts to
-them when it writes the files, load_bq.py turns the same lists into the table schemas.
+Nothing here needs a cloud account. `crp query` reads these files with DuckDB, and `crp load` sends
+the same Parquet files to BigQuery. The column lists below are the one place the types are written
+down: export.py casts to them, load_bq.py builds the BigQuery schemas from them, and query.py uses
+them to read CSV back with the right types.
 """
 
-from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
 
 from crp.staging import Staging
 
-# (column, BigQuery type)
+# (column, BigQuery type). Every column is NULLABLE in the files.
 PAYMENTS = [
     ("row_id", "STRING"),
+    ("extract_method", "STRING"),
     ("agency_id", "STRING"),
     ("agency_name", "STRING"),
     ("payment_date", "DATE"),
     ("check_number", "STRING"),
     ("vendor_id", "STRING"),
-    ("vendor_scope", "STRING"),
     ("vendor_name_raw", "STRING"),
+    ("vendor_name_norm", "STRING"),
     ("vendor_canonical", "STRING"),
+    ("payee_kind", "STRING"),
     ("amount", "NUMERIC"),
     ("description", "STRING"),
-    ("chosen_method", "STRING"),
+    ("flags", "STRING"),
+    ("account_number", "STRING"),
+    ("account_name", "STRING"),
+    ("fund", "STRING"),
+    ("department", "STRING"),
+    ("invoice_number", "STRING"),
+    ("n_sources", "INT64"),
+    ("first_source_sha256", "STRING"),
     ("final_status", "STRING"),
-    ("validation_flags", "STRING"),
-    ("is_void", "BOOL"),
+]
+PAYMENT_SOURCES = [
+    ("row_id", "STRING"),
+    ("extract_method", "STRING"),
     ("source_sha256", "STRING"),
-    ("n_source_files", "INT64"),
-    ("loaded_at", "TIMESTAMP"),
+    ("page", "INT64"),
+    ("url", "STRING"),
 ]
 VENDORS = [
     ("vendor_id", "STRING"),
-    ("canonical_name", "STRING"),
     ("agency_id", "STRING"),
-    ("n_names", "INT64"),
+    ("canonical_name", "STRING"),
+    ("n_aliases", "INT64"),
     ("n_rows", "INT64"),
+    ("total_amount", "NUMERIC"),
+    ("payee_kind", "STRING"),
 ]
 VENDOR_ALIASES = [
-    ("vendor_id", "STRING"),
+    ("agency_id", "STRING"),
     ("vendor_name_norm", "STRING"),
+    ("vendor_id", "STRING"),
     ("n_rows", "INT64"),
 ]
-TABLES = {"payments": PAYMENTS, "vendors": VENDORS, "vendor_aliases": VENDOR_ALIASES}
+VENDOR_REVIEW_PAIRS = [
+    ("agency_id", "STRING"),
+    ("name_a", "STRING"),
+    ("name_b", "STRING"),
+    ("score", "FLOAT64"),
+    ("reason", "STRING"),
+]
+TABLES = {
+    "payments": PAYMENTS,
+    "payment_sources": PAYMENT_SOURCES,
+    "vendors": VENDORS,
+    "vendor_aliases": VENDOR_ALIASES,
+    "vendor_review_pairs": VENDOR_REVIEW_PAIRS,
+}
+FORMATS = ("parquet", "csv")
 
 # BigQuery type -> the DuckDB type that Parquet writes as that BigQuery type.
-# NUMERIC has 9 decimals in BigQuery, 2 decimals here, so DECIMAL(18, 2) loads without change.
+# DECIMAL(18, 2) is a Parquet decimal, which BigQuery reads as NUMERIC (precision up to 38, scale
+# up to 9), so an amount never passes through a float. DOUBLE becomes FLOAT64, BIGINT INT64.
 DUCKDB_TYPES = {
     "STRING": "VARCHAR",
-    "BOOL": "BOOLEAN",
     "DATE": "DATE",
     "NUMERIC": "DECIMAL(18, 2)",
     "INT64": "BIGINT",
-    "TIMESTAMP": "TIMESTAMPTZ",  # with a zone, so Parquet marks it UTC and BigQuery reads TIMESTAMP
+    "FLOAT64": "DOUBLE",
+}
+
+# What each table is read from. Column order and types are applied by select_sql.
+SOURCES = {
+    "payments": """
+        (SELECT r.*, a.name AS agency_name, v.canonical_name AS vendor_canonical
+         FROM rows_final r
+         LEFT JOIN agency_names a ON a.agency_id = r.agency_id
+         LEFT JOIN vendors v ON v.vendor_id = r.vendor_id)
+    """,
+    # One row per (payment, file that printed it). A file fetched from several URLs gets the
+    # smallest URL, so the output does not depend on row order.
+    "payment_sources": """
+        (SELECT s.row_id, s.extract_method, s.source_sha256, s.page,
+                (SELECT min(f.url) FROM files f WHERE f.sha256 = s.source_sha256) AS url
+         FROM row_sources s
+         WHERE EXISTS (SELECT 1 FROM rows_final r
+                       WHERE r.row_id = s.row_id AND r.extract_method = s.extract_method))
+    """,
+    "vendors": "vendors",
+    "vendor_aliases": "vendor_aliases",
+    "vendor_review_pairs": "vendor_review_pairs",
 }
 
 
@@ -62,96 +113,66 @@ class ExportError(Exception):
     pass
 
 
-def vendor_scope(con: duckdb.DuckDBPyConnection) -> str:
-    """The scope `crp match` used for the vendor tables: "agency" or "global"."""
+def check_ready(con: duckdb.DuckDBPyConnection) -> None:
+    """Raise ExportError unless rows_final has rows and every one has a vendor_id."""
     Staging(con)
-    row = con.execute("SELECT value FROM pipeline_meta WHERE key = 'vendor_scope'").fetchone()
-    if not row:
-        raise ExportError("The match scope is not recorded. Run `crp match` again.")
-    return row[0]
-
-
-def build_load_set(
-    con: duckdb.DuckDBPyConnection,
-    agency_names: dict[str, str],
-    loaded_at: datetime | None = None,
-) -> int:
-    """Create the temp table load_payments: one row per row_id. Returns its row count.
-
-    rows_final has one row per payment per file. The copy kept is the one from the file fetched
-    last (manifest `files.fetched_at`, the latest fetch if a file came from several URLs), ties
-    broken by the larger source_sha256 so the result never depends on row order. A file with no
-    manifest row sorts as oldest. n_source_files is how many files the payment appeared in.
-    """
-    Staging(con)
-    missing = con.execute("SELECT count(*) FROM rows_final WHERE vendor_id IS NULL").fetchone()[0]
+    total, missing = con.execute(
+        "SELECT count(*), count(*) FILTER (WHERE vendor_id IS NULL) FROM rows_final"
+    ).fetchone()
+    if not total:
+        raise ExportError("rows_final is empty. Run `crp finalize` and `crp match` first.")
     if missing:
-        raise ExportError(f"{missing} rows in rows_final have no vendor_id. Run `crp match` first.")
-    scope = vendor_scope(con)
-    loaded_at = loaded_at or datetime.now(UTC)
-    con.execute("CREATE OR REPLACE TEMP TABLE agency_names (agency_id VARCHAR, name VARCHAR)")
-    if agency_names:
-        con.executemany("INSERT INTO agency_names VALUES (?, ?)", list(agency_names.items()))
-    con.execute(
-        """
-        CREATE OR REPLACE TEMP TABLE load_payments AS
-        WITH fetched AS (
-            SELECT sha256, max(fetched_at) AS fetched_at FROM files GROUP BY sha256
-        ),
-        ranked AS (
-            SELECT r.*,
-                   count(*) OVER (PARTITION BY r.row_id) AS n_source_files,
-                   row_number() OVER (
-                       PARTITION BY r.row_id
-                       ORDER BY f.fetched_at DESC NULLS LAST, r.source_sha256 DESC
-                   ) AS rn
-            FROM rows_final r LEFT JOIN fetched f ON f.sha256 = r.source_sha256
+        raise ExportError(
+            f"{missing} of {total} rows in rows_final have no vendor_id. "
+            "Run `crp match` after `crp finalize`."
         )
-        SELECT r.row_id, r.agency_id, a.name AS agency_name, r.payment_date, r.check_number,
-               r.vendor_id, ? AS vendor_scope, r.vendor_name_raw,
-               v.canonical_name AS vendor_canonical, r.amount,
-               r.description, r.chosen_method, r.final_status,
-               COALESCE(r.validation_flags, '') AS validation_flags,
-               COALESCE(r.is_void, FALSE) AS is_void, r.source_sha256,
-               r.n_source_files, ?::TIMESTAMPTZ AS loaded_at
-        FROM ranked r
-        LEFT JOIN agency_names a ON a.agency_id = r.agency_id
-        LEFT JOIN vendors v ON v.vendor_id = r.vendor_id
-        WHERE r.rn = 1
-        """,
-        [scope, loaded_at],
-    )
-    return con.execute("SELECT count(*) FROM load_payments").fetchone()[0]
 
 
-def _select(columns: list[tuple[str, str]], source: str) -> str:
-    cols = ", ".join(f"CAST({c} AS {DUCKDB_TYPES[t]}) AS {c}" for c, t in columns)
-    return f"SELECT {cols} FROM {source} ORDER BY 1, 2"
+def select_sql(name: str, source: str) -> str:
+    """SELECT every column of `name` cast to its declared type, in a fixed row order."""
+    cols = ", ".join(f"CAST({c} AS {DUCKDB_TYPES[t]}) AS {c}" for c, t in TABLES[name])
+    return f"SELECT {cols} FROM {source} ORDER BY {', '.join(c for c, _ in TABLES[name])}"
 
 
-def _copy(con: duckdb.DuckDBPyConnection, query: str, path: Path) -> None:
-    quoted = str(path).replace("'", "''")
-    con.execute(f"COPY ({query}) TO '{quoted}' (FORMAT PARQUET)")
+def table_path(out_dir: Path, name: str, fmt: str) -> Path:
+    return out_dir / f"{name}.{fmt}"
 
 
 def export_all(
     con: duckdb.DuckDBPyConnection,
     out_dir: Path,
     agency_names: dict[str, str],
-    loaded_at: datetime | None = None,
+    fmt: str = "parquet",
 ) -> dict[str, tuple[Path, int]]:
-    """Write payments, vendors and vendor_aliases as Parquet. Returns name -> (path, rows)."""
+    """Write the five tables as `fmt`. Returns name -> (path, rows written).
+
+    payments is rows_final as it is, plus agency_name and vendor_canonical: finalize already made
+    it one row per distinct payment (decision 65). Files of the other format with the same names
+    are removed, so `crp query` can never read a stale set.
+    """
+    if fmt not in FORMATS:
+        raise ExportError(f"Unknown format {fmt!r}. Use parquet or csv.")
+    check_ready(con)
+    con.execute("CREATE OR REPLACE TEMP TABLE agency_names (agency_id VARCHAR, name VARCHAR)")
+    if agency_names:
+        con.executemany("INSERT INTO agency_names VALUES (?, ?)", list(agency_names.items()))
     out_dir.mkdir(parents=True, exist_ok=True)
-    build_load_set(con, agency_names, loaded_at)
-    sources = {
-        "payments": "load_payments",
-        "vendors": "vendors",
-        "vendor_aliases": "vendor_aliases",
-    }
+    options = "FORMAT PARQUET" if fmt == "parquet" else "FORMAT CSV, HEADER"
     result = {}
-    for name, columns in TABLES.items():
-        path = out_dir / f"{name}.parquet"
-        _copy(con, _select(columns, sources[name]), path)
-        n = con.execute(f"SELECT count(*) FROM read_parquet('{path}')").fetchone()[0]
+    for name in TABLES:
+        for other in FORMATS:
+            if other != fmt:
+                table_path(out_dir, name, other).unlink(missing_ok=True)
+        path = table_path(out_dir, name, fmt)
+        quoted = str(path).replace("'", "''")
+        n = con.execute(
+            f"COPY ({select_sql(name, SOURCES[name])}) TO '{quoted}' ({options})"
+        ).fetchone()[0]
         result[name] = (path, n)
+    final = con.execute("SELECT count(*) FROM rows_final").fetchone()[0]
+    if result["payments"][1] != final:  # a duplicate vendor_id in vendors would multiply rows
+        raise ExportError(
+            f"payments has {result['payments'][1]} rows but rows_final has {final}: "
+            "vendors has a duplicate vendor_id. Run `crp match` again."
+        )
     return result

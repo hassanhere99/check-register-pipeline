@@ -1,0 +1,23 @@
+agency_id,match,pattern,payee_kind,note
+# Rules are tried top to bottom and the first match wins; no match means vendor.
+# agency_id * applies to every agency. match is exact, prefix, contains or regex, tested against
+# vendor_name_norm (uppercase, punctuation as spaces). Keep this list short: when in doubt, leave it out.
+cass_tx,exact,CASS COUNTY PAYROLL ACC,payroll,Cass payroll account (name cut at 23 characters)
+potter_tx,prefix,SALARY ,payroll,Potter pseudo-payee SALARY-<office>
+potter_tx,prefix,SALARIES ,payroll,Potter pseudo-payee SALARIES-<group>
+potter_tx,exact,GROUP INSURANCE,tax_benefit,Potter account-category payee
+potter_tx,exact,RETIREMENT,tax_benefit,Potter account-category payee
+potter_tx,exact,SOCIAL SECURITY TAX,tax_benefit,Potter account-category payee
+potter_tx,exact,UNEMPLOYMENT INSURANCE,tax_benefit,Potter account-category payee
+potter_tx,exact,WORKERS COMPENSATION INSURANCE,tax_benefit,Potter account-category payee
+cass_tx,prefix,TAC HEBP,tax_benefit,Texas Association of Counties employee health benefit pool premiums
+potter_tx,prefix,TAC HEALTH AND EMPLOYEE BENEFITS,tax_benefit,same pool as TAC HEBP
+cass_tx,prefix,CASS COUNTY ,government,the county's own offices (payroll is matched above)
+*,prefix,CITY OF ,government,
+*,prefix,TEXAS COMPTROLLER OF,government,
+*,prefix,TEXAS DEPT OF STATE HEA,government,name cut at 23 characters
+cass_tx,prefix,TDCJ ,government,Texas Department of Criminal Justice
+cass_tx,prefix,SIXTH COURT OF APPEALS,government,
+*,regex,"\bCOUNTY (SHERIFF|CLERK|TREASURER|CONSTABLE)",government,
+*,regex,"\bSHERIFFS?( OFFICE| DEPARTMENT)?$",government,
+*,prefix,CLERK OF THE ,government,

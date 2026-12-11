@@ -2,31 +2,36 @@ from rapidfuzz import fuzz
 
 from crp.match import (
     UnionFind,
-    block_key,
+    block_keys,
     block_stats,
+    candidate_pairs,
     cluster_names,
-    make_vendor_id,
+    digit_tokens,
     match_vendors,
+    mint_vendor_id,
 )
 from crp.staging import Staging
 from crp.standardize import normalize_vendor
 
 
 def final(manifest, rows):
-    """rows: (agency_id, raw vendor name). Fills rows_final directly, one payment per tuple."""
+    """rows: (agency_id, raw vendor name[, flags[, payee_kind]]). Fills rows_final directly."""
     Staging(manifest.con)
-    for i, (agency, raw) in enumerate(rows):
+    start = manifest.con.execute("SELECT count(*) FROM rows_final").fetchone()[0]
+    for i, (agency, raw, *more) in enumerate(rows, start=start):
+        flags, kind = (more + ["", "vendor"][len(more) :])[:2]
         manifest.con.execute(
-            "INSERT INTO rows_final (row_id, agency_id, source_sha256, payment_date, "
-            "check_number, vendor_name_raw, vendor_name_norm, amount, chosen_method, "
-            "final_status) VALUES (?, ?, 'f', '2024-01-01', '1', ?, ?, 1.00, 'text', 'verified')",
-            [f"r{i}", agency, raw, normalize_vendor(raw)],
+            "INSERT INTO rows_final (row_id, extract_method, agency_id, payment_date, "
+            "check_number, vendor_name_raw, vendor_name_norm, amount, flags, n_sources, "
+            "first_source_sha256, final_status, payee_kind) "
+            "VALUES (?, 'text', ?, '2024-01-01', '1', ?, ?, 1.00, ?, 1, 'f', 'verified', ?)",
+            [f"r{i}", agency, raw, normalize_vendor(raw, flags), flags, kind],
         )
 
 
 def vendors_of(manifest):
     return manifest.con.execute(
-        "SELECT canonical_name, agency_id, n_names, n_rows FROM vendors ORDER BY ALL"
+        "SELECT canonical_name, agency_id, n_aliases, n_rows FROM vendors ORDER BY ALL"
     ).fetchall()
 
 
@@ -48,7 +53,7 @@ def test_suffix_and_punctuation_variants_merge(manifest):
 
 
 def test_word_order_merges_through_the_block_key(manifest):
-    assert block_key("ACME PAVING") == block_key("PAVING ACME")
+    assert block_keys("ACME PAVING") & block_keys("PAVING ACME")
     final(manifest, [("a1", "ACME PAVING"), ("a1", "PAVING ACME")])
     assert match_vendors(manifest.con)["vendors"] == 1
 
@@ -59,8 +64,10 @@ def test_pair_in_the_review_band_is_listed_not_merged(manifest):
     final(manifest, [("a1", a), ("a1", b)])
     s = match_vendors(manifest.con)
     assert (s["vendors"], s["review_pairs"]) == (2, 1)
-    pair = manifest.con.execute("SELECT a, b, score, agency_id FROM vendor_review_pairs").fetchone()
-    assert pair[:2] == (a, b) and 85 < pair[2] < 86 and pair[3] == "a1"
+    pair = manifest.con.execute(
+        "SELECT name_a, name_b, score, agency_id, reason FROM vendor_review_pairs"
+    ).fetchone()
+    assert pair[:2] == (a, b) and 85 < pair[2] < 86 and pair[3:] == ("a1", "similar name")
 
 
 def test_a_pair_below_the_review_band_is_ignored():
@@ -92,10 +99,10 @@ def test_canonical_is_the_most_frequent_name_then_alphabetical():
 
 
 def test_a_typo_in_the_first_letters_is_never_compared():
-    # Known miss, see decision 40: the pair would merge if it were scored, but the blocking key
+    # Known miss, see decision 58: the pair would merge if it were scored, but the blocking key
     # never sends it to the scorer.
     a, b = "AMARICAN PAVING", "AMERICAN PAVING"
-    assert block_key(a) != block_key(b)
+    assert not block_keys(a) & block_keys(b)
     assert fuzz.token_sort_ratio(a, b) >= 92
     clusters, _ = cluster_names({a: 1, b: 1}, 92, 80)
     assert len(clusters) == 2
@@ -152,7 +159,7 @@ def test_vendor_id_is_stable_across_row_order_and_differs_by_agency(manifest):
     manifest.con.execute("DELETE FROM rows_final")
     final(manifest, list(reversed(ROWS)))
     assert ids() == first
-    assert first[("a1", "ACME PAVING")] == make_vendor_id("a1", "ACME PAVING")
+    assert first[("a1", "ACME PAVING")] == mint_vendor_id("a1", ["ACME PAVING"])
     assert first[("a1", "ACME PAVING")] != first[("a2", "ACME PAVING")]
 
 
@@ -191,32 +198,197 @@ def test_raw_name_is_never_changed(manifest):
 
 def test_block_stats():
     names = ["ACME PAVING", "PAVING ACME", "ACME PAVERS", "ZETA SUPPLY", "BOLT CO"]
-    # ACME block: 3 names (3 pairs). ZETA and BOLT blocks have one name each.
+    # The ACME names meet under three keys (sorted words, first sorted word, first word), but
+    # the pairs are counted once. ZETA and BOLT never meet anything.
     assert block_stats(names) == {
-        "blocks": 3, "largest_key": "ACME", "largest_size": 3, "pairs_scored": 3,
+        "blocks": 3, "largest_key": "t:ACME", "largest_size": 3, "pairs_scored": 3,
     }  # fmt: skip
     assert block_stats([])["blocks"] == 0
 
 
 def test_match_returns_block_numbers_per_scope(manifest):
     final(manifest, [("a1", "ACME PAVING"), ("a1", "ACME PAVERS"), ("a2", "ACME PAVING")])
-    s = match_vendors(manifest.con)  # agency scope: a1 has 1 block of 2, a2 has 1 block of 1
-    assert (s["blocks"], s["largest_size"], s["pairs_scored"]) == (2, 2, 1)
-    s = match_vendors(manifest.con, scope="global")  # all in one block of 2 distinct names
+    s = match_vendors(manifest.con)  # agency scope: a1 has 3 blocks of 2, a2 has none
+    assert (s["blocks"], s["largest_size"], s["pairs_scored"]) == (3, 2, 1)
+    s = match_vendors(manifest.con, scope="global")  # all in one scope: 2 distinct names
     assert (s["blocks"], s["largest_key"], s["largest_size"], s["pairs_scored"]) == (
-        1, "ACME", 2, 1,
+        3, "t:ACME", 2, 1,
     )  # fmt: skip
 
 
-def scope_of(manifest):
-    return manifest.con.execute(
-        "SELECT value FROM pipeline_meta WHERE key = 'vendor_scope'"
-    ).fetchall()
+# ---- blocking ---------------------------------------------------------------------------------
 
 
-def test_match_records_the_scope_it_used(manifest):
+def pairs(*names):
+    return candidate_pairs(names)[1]
+
+
+def test_a_trailing_initial_does_not_hide_a_pair():
+    # Sorted words put the initial first ("F JUDITH SNYDER"), so the first key alone misses it.
+    a, b = "SNYDER JUDITH", "SNYDER JUDITH F"
+    assert not any(k.startswith("s:") for k in block_keys(a) & block_keys(b))
+    assert (a, b) in pairs(a, b)
+    assert 92 <= fuzz.token_sort_ratio(a, b) < 93
+    clusters, _ = cluster_names({a: 3, b: 3}, 92, 80)
+    assert len(clusters) == 1
+
+
+def test_a_person_with_an_extra_last_word_still_meets_the_short_name():
+    a, b = "JONES T THERESA", "JONES T THERESA GALINDO"  # GALINDO sorts first
+    assert (a, b) in pairs(a, b)
+
+
+def test_stop_words_and_short_words_make_no_key():
+    keys = block_keys("THE CITY OF LINDEN")
+    assert {"t:LIND", "f:LIND"} <= keys
+    assert not {"t:CITY", "f:CITY", "t:THE", "f:THE"} & keys
+    assert not pairs("CITY OF LINDEN", "CITY OF AVINGER") - {("CITY OF AVINGER", "CITY OF LINDEN")}
+    keys = block_keys("TEXAS COUNTY")  # only stop words: no t/f key, the sorted-words key stays
+    assert keys == {"s:COUN"}
+
+
+def test_pairs_are_listed_once_however_many_keys_they_share():
+    assert pairs("ACME PAVING", "ACME PAVERS") == {("ACME PAVERS", "ACME PAVING")}
+
+
+# ---- digits -----------------------------------------------------------------------------------
+
+
+def test_digit_tokens():
+    assert digit_tokens("PRECINCT 1 CONSTABLE") == ("1",)
+    assert digit_tokens("ACME") == ()
+
+
+def test_names_with_different_numbers_never_merge_or_enter_review():
+    for a, b in (("CONSTABLE PRECINCT 1", "CONSTABLE PRECINCT 2"), ("MUD 1", "MUD 2")):
+        assert fuzz.token_sort_ratio(a, b) >= 80  # without the guard they would be a pair
+        clusters, review = cluster_names({a: 1, b: 1}, 92, 80)
+        assert len(clusters) == 2 and review == []
+
+
+def test_a_number_on_one_side_only_is_also_a_difference():
+    clusters, review = cluster_names({"ACME PAVING 2": 1, "ACME PAVING": 1}, 92, 80)
+    assert len(clusters) == 2 and review == []
+
+
+# ---- cut names --------------------------------------------------------------------------------
+
+
+def test_a_cut_name_that_is_a_prefix_goes_to_review_never_merged():
+    cut, full = "TEXAS ASSOCIATION OF CO", "TEXAS ASSOCIATION OF COUNTIES"
+    assert fuzz.token_sort_ratio(cut, full) < 90
+    clusters, review = cluster_names({cut: 5, full: 2}, 92, 80, {cut})
+    assert len(clusters) == 2
+    assert [(a, b, why) for a, b, _, why in review] == [(cut, full, "truncation prefix")]
+
+
+def test_a_cut_prefix_is_reviewed_even_when_the_score_would_merge_it():
+    cut, full = "SOUTHWESTERN ELECTRIC P", "SOUTHWESTERN ELECTRIC PW"
+    assert fuzz.token_sort_ratio(cut, full) >= 92
+    clusters, review = cluster_names({cut: 5, full: 2}, 92, 80, {cut})
+    assert len(clusters) == 2 and review[0][3] == "truncation prefix"
+    clusters, review = cluster_names({cut: 5, full: 2}, 92, 80)  # same names, not flagged cut
+    assert len(clusters) == 1 and review == []
+
+
+def test_a_cut_name_is_found_even_without_a_shared_block():
+    cut, full = "THE ACME PAVING AND SEAL", "THE ACME PAVING AND SEALING"
+    clusters, review = cluster_names({cut: 1, full: 1}, 92, 80, {cut})
+    assert len(clusters) == 2 and len(review) == 1
+
+
+def test_a_cut_prefix_with_different_numbers_is_ignored():
+    _, review = cluster_names({"PRECINCT 1 CON": 1, "PRECINCT 12 CONSTABLE": 1}, 92, 80,
+                              {"PRECINCT 1 CON"})  # fmt: skip
+    assert review == []
+
+
+def test_match_vendors_reads_the_cut_flag_from_rows(manifest):
+    final(manifest, [
+        ("a1", "TEXAS ASSOCIATION OF CO", "vendor_truncated"),
+        ("a1", "TEXAS ASSOCIATION OF COUNTIES"),
+        ("a2", "TEXAS ASSOCIATION OF CO", "vendor_truncated"),  # no full name in a2
+    ])  # fmt: skip
+    s = match_vendors(manifest.con)
+    assert s["vendors"] == 3 and s["review_by_reason"] == {"truncation prefix": 1}
+    assert manifest.con.execute(
+        "SELECT agency_id, name_a, name_b, reason FROM vendor_review_pairs"
+    ).fetchall() == [
+        ("a1", "TEXAS ASSOCIATION OF CO", "TEXAS ASSOCIATION OF COUNTIES", "truncation prefix")
+    ]
+
+
+# ---- persisted vendor ids ---------------------------------------------------------------------
+
+
+def ids_by_name(manifest):
+    return dict(
+        manifest.con.execute(
+            "SELECT vendor_name_norm, vendor_id FROM rows_final GROUP BY ALL"
+        ).fetchall()
+    )
+
+
+def test_vendor_id_survives_a_change_of_the_most_frequent_spelling(manifest):
+    final(manifest, [("a1", "RIVER VALLEY TRACTOR")] * 3 + [("a1", "RIVER VALLEY TRACTOR-TE")] * 2)
+    match_vendors(manifest.con)
+    first = ids_by_name(manifest)
+    assert first["RIVER VALLEY TRACTOR"] == first["RIVER VALLEY TRACTOR TE"]
+    assert manifest.con.execute("SELECT canonical_name FROM vendors").fetchone() == (
+        "RIVER VALLEY TRACTOR",
+    )
+    final(manifest, [("a1", "RIVER VALLEY TRACTOR-TE")] * 4)  # the next register tips the count
+    match_vendors(manifest.con)
+    assert manifest.con.execute("SELECT canonical_name FROM vendors").fetchone() == (
+        "RIVER VALLEY TRACTOR TE",
+    )
+    assert ids_by_name(manifest) == first
+
+
+def test_a_merge_takes_the_smallest_existing_id(manifest):
+    final(manifest, [("a1", "ACME PAVING"), ("a1", "ACME PAVINGS")])
+    match_vendors(manifest.con, merge_at=99, review_at=99)  # kept apart
+    ids = ids_by_name(manifest)
+    assert ids["ACME PAVING"] != ids["ACME PAVINGS"]
+    match_vendors(manifest.con)  # now they merge
+    assert set(ids_by_name(manifest).values()) == {min(ids.values())}
+
+
+def test_a_split_cluster_keeps_the_id_with_the_larger_part_and_ids_stay_unique(manifest):
+    final(manifest, [("a1", "ACME PAVING")] * 3 + [("a1", "ACME PAVINGS")])
+    match_vendors(manifest.con)
+    ids = ids_by_name(manifest)
+    assert ids["ACME PAVING"] == ids["ACME PAVINGS"]
+    old = ids["ACME PAVING"]
+    match_vendors(manifest.con, merge_at=99, review_at=99)  # stricter: they now split
+    ids = ids_by_name(manifest)
+    assert ids["ACME PAVING"] == old and ids["ACME PAVINGS"] != old
+
+
+def test_vendor_ids_table_is_kept_and_keeps_first_seen(manifest):
     final(manifest, [("a1", "ACME PAVING")])
     match_vendors(manifest.con)
-    assert scope_of(manifest) == [("agency",)]
+    first = manifest.con.execute("SELECT * FROM vendor_ids").fetchall()
+    final(manifest, [("a1", "ZETA SUPPLY")])
+    match_vendors(manifest.con)
+    after = manifest.con.execute("SELECT * FROM vendor_ids ORDER BY vendor_name_norm").fetchall()
+    assert len(after) == 2 and first[0] in after  # same id, same first_seen_at
+
+
+def test_global_scope_has_its_own_ids(manifest):
+    final(manifest, [("a1", "SMITH CONSTRUCTION"), ("a2", "SMITH CONSTRUCTION")])
+    match_vendors(manifest.con)
     match_vendors(manifest.con, scope="global")
-    assert scope_of(manifest) == [("global",)]  # replaced, not added
+    keys = {k for (k,) in manifest.con.execute("SELECT scope_key FROM vendor_ids").fetchall()}
+    assert keys == {"a1", "a2", "global"}
+
+
+# ---- payee kind on vendors --------------------------------------------------------------------
+
+
+def test_vendor_payee_kind_and_totals(manifest):
+    final(manifest, [("a1", "SALARY JUDGE", "", "payroll")] * 2 + [("a1", "ACME")])
+    match_vendors(manifest.con)
+    assert manifest.con.execute(
+        "SELECT canonical_name, payee_kind, n_rows, total_amount FROM vendors ORDER BY 1"
+    ).fetchall() == [("ACME", "vendor", 1, 1), ("SALARY JUDGE", "payroll", 2, 2)]

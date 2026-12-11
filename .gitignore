@@ -10,3 +10,5 @@ data/*.duckdb.wal
 .pr/
 data/eval/
 data/export/
+data/gold/draft_*.csv
+.DS_Store

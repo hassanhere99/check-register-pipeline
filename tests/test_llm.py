@@ -1,382 +1,579 @@
-"""The LLM path, with a fake client. No test here calls the real API."""
+"""The LLM path with a fake provider. No test here calls a real model."""
 
-import base64
-import json
+import re
 import shutil
+from datetime import date
 from decimal import Decimal
-from types import SimpleNamespace
+from pathlib import Path
 
-import anthropic
-import httpx
 import pytest
 from fixtures import make_pdfs as fx
 from fixtures.helpers import add_file, count, status
 from tenacity import wait_none
 
-from crp.extract.llm import LlmExtractor, make_extractor, parse_item
-from crp.extract.runner import run_llm
+from crp.extract.llm import (
+    LlmExtractor,
+    PageInput,
+    ProviderError,
+    ProviderReply,
+    RetryableError,
+    _Facts,
+    find_line,
+)
+from crp.extract.quality import assess
+from crp.extract.runner import run_llm, run_text
+from crp.extract.text_pdf import VOID_REASON, extract_pdf
+from crp.manifest import Manifest
 
 D = Decimal
+REAL = Path(__file__).parent / "fixtures" / "real"
 needs_poppler = pytest.mark.skipif(not shutil.which("pdftoppm"), reason="needs poppler")
+PNG = b"\x89PNG"
+
+LINE = re.compile(r"^(\d\d)/(\d\d)/(\d{4}) (?:(\d{3,}) )?(.+?) (\$[\d,]+\.\d\d-?)$")
 
 
-def reply(rows, printed_total=None, *, tokens=(100, 20), stop="tool_use", tool="record_rows"):
-    payload = {"rows": rows}
-    if printed_total is not None:
-        payload["printed_total"] = printed_total
-    block = SimpleNamespace(type="tool_use", name=tool, input=payload)
-    return SimpleNamespace(
-        content=[block], stop_reason=stop, model="fake-model-1",
-        usage=SimpleNamespace(input_tokens=tokens[0], output_tokens=tokens[1]),
+def reply(rows, *, tokens=(100, 20), truncated=False, **extra):
+    return ProviderReply(
+        data={"rows": rows, **extra}, input_tokens=tokens[0], output_tokens=tokens[1],
+        truncated=truncated, model="fake-model-1",
     )  # fmt: skip
 
 
-def api_error(cls, status_code):
-    req = httpx.Request("POST", "https://api.invalid/v1/messages")
-    return cls("boom", response=httpx.Response(status_code, request=req), body=None)
-
-
-class FakeClient:
-    """Plays back a script. An item that is an exception is raised, anything else is returned."""
-
-    def __init__(self, *script):
-        self.script = list(script)
-        self.calls = []
-        self.messages = SimpleNamespace(create=self._create)
-
-    def _create(self, **kwargs):
-        self.calls.append(kwargs)
-        item = self.script.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-
-def extractor(*script):
-    client = FakeClient(*script)
-    return LlmExtractor(client, "fake-model-1", wait=wait_none()), client
-
-
-def row(date, check, vendor, amount, **extra):
+def row(when, check, vendor, amount, void=False):
     return {
-        "payment_date": date, "check_number": check, "vendor_name": vendor, "amount": amount,
-        **extra,
+        "date": when, "check_number": check, "vendor_name": vendor, "amount": amount,
+        "void": void,
     }  # fmt: skip
 
 
-GOOD = [
-    row("2024-01-05", "10234", "ACME OFFICE SUPPLY", "1234.56"),
-    row("2024-01-05", "10235", "CITY WATER DEPARTMENT", "89.10"),
-    row("2024-01-08", "10236", "SMITH & SONS CONSTRUCTION LLC", "125000.00"),
-    row("2024-01-09", "", "TEXAS COMPTROLLER OF PUBLIC ACCOUNTS", "4310.00"),
-    row("2024-01-10", "10237", "J. DOE", "50.00"),
-]
+def echo(page: PageInput) -> ProviderReply:
+    """Reads the synthetic fixture lines like a perfect model would."""
+    rows = []
+    for line in (page.text or "").splitlines():
+        m = LINE.match(line)
+        if m:
+            mm, dd, yyyy, check, vendor, amount = m.groups()
+            check = check or ""
+            amt = amount.replace("$", "").replace(",", "")
+            if amt.endswith("-"):
+                amt = "-" + amt[:-1]
+            rows.append(row(f"{yyyy}-{mm}-{dd}", check, vendor, amt))
+    return reply(rows)
 
 
-def run(tmp_path, ex, pages=fx.CLEAN):
+class FakeProvider:
+    """Plays a script. An item is a ProviderReply, an Exception (raised) or a function of the
+    page input. When the script runs out, `default` answers."""
+
+    name = "fake"
+    model = "fake-model-1"
+
+    def __init__(self, *script, default=echo, supports_images=True):
+        self.script = list(script)
+        self.default = default
+        self.supports_images = supports_images
+        self.inputs: list[PageInput] = []
+
+    def complete(self, system, page, schema):
+        self.inputs.append(page)
+        item = self.script.pop(0) if self.script else self.default
+        if isinstance(item, Exception):
+            raise item
+        return item(page) if callable(item) else item
+
+
+def extractor(provider, **kw):
+    return LlmExtractor(provider, wait=wait_none(), **kw)
+
+
+def run(tmp_path, provider, pages=fx.CLEAN, **kw):
     path = fx.write_pdf(tmp_path / "f.pdf", pages)
-    return ex.extract_pdf(path, "a1", "sha-f")
+    return extractor(provider).extract_pdf(path, "a1", "sha-f", **kw)
 
 
-def test_good_rows_become_rows_with_decimal_amounts(tmp_path):
-    ex, client = extractor(reply(GOOD, "130684.66"))
-    result = run(tmp_path, ex)
-    assert [(r.check_number, r.amount) for r in result.rows] == [
-        ("10234", D("1234.56")), ("10235", D("89.10")), ("10236", D("125000.00")),
-        ("", D("4310.00")), ("10237", D("50.00")),
-    ]  # fmt: skip
-    assert all(r.extract_method == "llm" and isinstance(r.amount, Decimal) for r in result.rows)
-    assert result.rejects == []
-    assert result.printed_total == D("130684.66")
+def keys(rows):
+    return {(r.check_number, r.payment_date, r.amount) for r in rows}
 
 
-def test_request_forces_the_tool_and_sends_the_page_text(tmp_path):
-    ex, client = extractor(reply(GOOD))
-    run(tmp_path, ex)
-    [call] = client.calls
-    assert call["model"] == "fake-model-1"
-    assert call["tool_choice"] == {"type": "tool", "name": "record_rows"}
-    [tool] = call["tools"]
-    assert set(tool["input_schema"]["properties"]) == {"rows", "printed_total"}
-    [block] = call["messages"][0]["content"]
-    assert block["type"] == "text" and "ACME OFFICE SUPPLY" in block["text"]
+# ---- reading a page -------------------------------------------------------------------------
 
 
-def test_token_usage_and_latency_are_recorded_per_call(tmp_path):
-    ex, _ = extractor(reply(GOOD, tokens=(1500, 300)))
-    [call] = run(tmp_path, ex).calls
-    assert (call.page, call.input_kind, call.model) == (1, "text", "fake-model-1")
-    assert (call.input_tokens, call.output_tokens) == (1500, 300)
+def test_text_page_is_sent_as_its_lines_and_rows_come_back(tmp_path):
+    provider = FakeProvider()
+    result = run(tmp_path, provider)
+    assert [r.check_number for r in result.rows] == ["10234", "10235", "10236", "", "10237"]
+    assert {r.extract_method for r in result.rows} == {"llm"}
+    [page] = provider.inputs
+    assert page.image_png is None
+    assert "01/05/2024 10234 ACME OFFICE SUPPLY $1,234.56" in page.text
+    assert (result.pages, result.pages_extracted, result.unread_pages) == (1, 1, [])
+
+
+def test_row_ids_match_the_text_method_for_the_same_payments(tmp_path):
+    path = fx.write_pdf(tmp_path / "f.pdf", fx.CLEAN)
+    text = extract_pdf(path, "a1", "sha-f")
+    llm = extractor(FakeProvider()).extract_pdf(path, "a1", "sha-f")
+    assert {r.row_id for r in llm.rows} == {r.row_id for r in text.rows}
+
+
+def test_schema_has_no_description_and_has_the_void_flag(tmp_path):
+    from crp.extract.llm import SCHEMA
+
+    props = SCHEMA["properties"]["rows"]["items"]["properties"]
+    assert set(props) == {"date", "check_number", "vendor_name", "amount", "void"}
+
+
+def test_call_records_tokens_model_and_chunk(tmp_path):
+    result = run(tmp_path, FakeProvider())
+    [call] = result.calls
+    assert (call.provider, call.model, call.page, call.chunk) == ("fake", "fake-model-1", 1, 1)
+    assert (call.input_tokens, call.output_tokens, call.truncated, call.error) == (
+        100, 20, False, None,
+    )  # fmt: skip
     assert call.latency_seconds >= 0
 
 
-def test_malformed_values_become_rejects_with_the_raw_json(tmp_path):
+def test_invalid_rows_are_rejected_with_the_raw_json(tmp_path):
     bad = [
-        row("2024-01-05", "10234", "ACME OFFICE SUPPLY", "$1,234.56"),  # not a plain decimal
-        row("2024-01-05", "10235", "CITY WATER DEPARTMENT", "89.1"),  # not 2 places
-        row("01/09/2024", "", "TEXAS COMPTROLLER OF PUBLIC ACCOUNTS", "4310.00"),  # not ISO
-        row("2024-02-30", "10236", "SMITH & SONS CONSTRUCTION LLC", "125000.00"),  # no such day
-        row("2024-01-10", "10237", "J. DOE", 50.0),  # a number, not a string
-        {"payment_date": "2024-01-10", "vendor_name": "J. DOE", "amount": "50.00"},  # no check key
-        "just a string",
+        row("2024-13-45", "10234", "ACME OFFICE SUPPLY", "1234.56"),
+        row("2024-01-05", "10234", "ACME OFFICE SUPPLY", "twelve"),
+        row("2024-01-05", "10234", "", "1234.56"),
+        "not an object",
     ]
-    result = run(tmp_path, extractor(reply([*bad, GOOD[4]]))[0])
-    assert [r.check_number for r in result.rows] == ["10237"]
-    assert len(result.rejects) == 7
-    assert [r.reason.split(":")[0] for r in result.rejects[:2]] == [
-        "amount not a plain 2-decimal string",
-        "amount not a plain 2-decimal string",
+    result = run(tmp_path, FakeProvider(reply(bad)))
+    assert result.rows == []
+    assert len(result.rejects) == 4
+    assert "ACME OFFICE SUPPLY" in result.rejects[0].raw_line
+    assert any("amount" in r.reason for r in result.rejects)
+
+
+def test_a_reply_without_a_rows_list_leaves_the_page_unread(tmp_path):
+    provider = FakeProvider(ProviderReply(None, 10, 2, False, "m"))
+    result = run(tmp_path, provider)
+    assert result.unread_pages == [1] and result.pages_extracted == 0
+    assert "no rows list" in result.unread_reason
+
+
+# ---- grounding ------------------------------------------------------------------------------
+
+
+def grounded(tmp_path, *rows):
+    result = run(tmp_path, FakeProvider(reply(list(rows))))
+    return result, [r.reason for r in result.rejects]
+
+
+def test_wrong_date_is_not_found_on_page(tmp_path):
+    result, reasons = grounded(tmp_path, row("2024-02-05", "10234", "ACME", "1234.56"))
+    assert result.rows == [] and "not found on page" in reasons[0]
+
+
+def test_check_and_amount_from_different_lines_are_refused(tmp_path):
+    # 10234 is on one line and 89.10 on another. Each is on the page, never together.
+    result, reasons = grounded(tmp_path, row("2024-01-05", "10234", "ACME", "89.10"))
+    assert result.rows == [] and "not found on page" in reasons[0]
+
+
+def test_sign_flip_is_refused_both_ways(tmp_path):
+    result, reasons = grounded(
+        tmp_path,
+        row("2024-01-05", "10234", "ACME", "-1234.56"),  # printed positive
+    )
+    assert result.rows == [] and "not found on page" in reasons[0]
+    voids = [[("03/04/2024", "30002", "BETA ELECTRIC VOID", "($1,200.00)")]]
+    page = [["REGISTER", fx.HEADER, *voids[0]]]
+    wrong = FakeProvider(reply([row("2024-03-04", "30002", "BETA", "1200.00")]))
+    flipped = run(tmp_path, wrong, page)
+    assert flipped.rows == [] and "not found on page" in flipped.rejects[0].reason
+    good = FakeProvider(reply([row("2024-03-04", "30002", "BETA", "-1200.00")]))
+    right = run(tmp_path, good, page)
+    assert [r.amount for r in right.rows] == [D("-1200.00")]
+
+
+def test_amount_must_match_as_a_whole_number(tmp_path):
+    result, _ = grounded(tmp_path, row("2024-01-05", "10234", "ACME", "234.56"))
+    assert result.rows == []  # 234.56 is inside 1,234.56 only as a substring
+
+
+def test_a_printed_line_grounds_only_one_row(tmp_path):
+    same = row("2024-01-05", "10234", "ACME OFFICE SUPPLY", "1234.56")
+    result, reasons = grounded(tmp_path, same, same)
+    assert len(result.rows) == 1 and "not found on page" in reasons[0]
+
+
+def test_row_without_check_number_is_grounded_on_date_and_amount(tmp_path):
+    result, _ = grounded(tmp_path, row("2024-01-09", "", "TEXAS COMPTROLLER", "4310.00"))
+    assert [r.amount for r in result.rows] == [D("4310.00")]
+
+
+def test_date_forms_are_normalised_before_comparing(tmp_path):
+    page = [["REGISTER", fx.HEADER, ("1/5/24", "10234", "ACME", "$10.00")]]
+    result = run(tmp_path, FakeProvider(reply([row("2024-01-05", "10234", "ACME", "10.00")])), page)
+    assert [r.payment_date for r in result.rows] == [date(2024, 1, 5)]
+
+
+# ---- voids, totals --------------------------------------------------------------------------
+
+
+def test_void_rows_go_to_rejects_and_are_counted(tmp_path):
+    rows = [
+        row("2024-01-05", "10234", "ACME OFFICE SUPPLY", "1234.56", void=True),
+        row("2024-01-05", "10235", "CITY WATER DEPARTMENT", "89.10"),
     ]
-    assert json.loads(result.rejects[0].raw_line)["amount"] == "$1,234.56"
-    assert "payment_date" in result.rejects[3].reason  # pydantic's message for Feb 30
-    assert result.rejects[4].reason.startswith("amount")  # the 50.0 float
+    result = run(tmp_path, FakeProvider(reply(rows)))
+    assert [r.check_number for r in result.rows] == ["10235"]
+    assert [r.reason for r in result.rejects] == [VOID_REASON]
+    assert (result.void_lines, result.void_total) == (1, D("1234.56"))
 
 
-def test_row_not_on_the_page_is_rejected(tmp_path):
-    invented = row("2024-01-11", "10238", "PHANTOM CONSULTING INC", "999.99")
-    wrong_amount = row("2024-01-10", "10237", "J. DOE", "51.00")  # real row, misread amount
-    result = run(tmp_path, extractor(reply([*GOOD, invented, wrong_amount]))[0])
-    assert len(result.rows) == 5
-    assert [r.reason for r in result.rejects] == [
-        "amount and check_number and vendor_name not found in page text",
-        "amount not found in page text",
-    ]
-    assert json.loads(result.rejects[0].raw_line)["vendor_name"] == "PHANTOM CONSULTING INC"
+def test_a_void_that_is_not_on_the_page_is_not_counted(tmp_path):
+    result = run(tmp_path, FakeProvider(reply([row("2024-01-05", "99999", "X", "5.00", True)])))
+    assert result.void_lines == 0 and "not found on page" in result.rejects[0].reason
 
 
-def test_wrapped_vendor_on_the_page_is_still_found(tmp_path):
-    rows = [row("2024-02-01", "20001", "NORTHEAST REGIONAL EDUCATION SERVICE CENTER", "2500.00")]
-    result = run(tmp_path, extractor(reply(rows))[0], fx.WRAPPED[:1])
-    assert [r.vendor_name for r in result.rows] == [rows[0]["vendor_name"]]
-
-
-def test_same_payment_twice_keeps_both_with_different_ids(tmp_path):
-    result = run(tmp_path, extractor(reply([GOOD[4], GOOD[4]]))[0])
-    assert len(result.rows) == 2 and result.rows[0].row_id != result.rows[1].row_id
-
-
-def test_malformed_printed_total_is_a_reject_not_a_total(tmp_path):
-    result = run(tmp_path, extractor(reply(GOOD, "$130,684.66"))[0])
+def test_printed_total_is_never_taken_from_the_model(tmp_path):
+    result = run(tmp_path, FakeProvider(reply([], printed_total="999.00")))
     assert result.printed_total is None
-    assert [r.reason for r in result.rejects] == ["printed_total malformed"]
+    voids = run(tmp_path, FakeProvider(), fx.VOIDS)  # the page prints its own Grand Total
+    assert voids.printed_total == D(fx.VOIDS_TOTAL)
+
+
+def test_run_prefers_the_text_methods_printed_total(manifest, tmp_path):
+    sha = add_file(manifest, tmp_path, "v.pdf", fx.VOIDS)
+    run_text(manifest)
+    run_llm(manifest, extractor(FakeProvider()), pages=None)
+    totals = manifest.con.execute(
+        "SELECT extract_method, printed_total FROM file_extracts WHERE source_sha256 = ? "
+        "ORDER BY 1",
+        [sha],
+    ).fetchall()
+    assert totals == [("llm", D(fx.VOIDS_TOTAL)), ("text", D(fx.VOIDS_TOTAL))]
+
+
+# ---- images ---------------------------------------------------------------------------------
+
+
+def test_image_page_without_vision_makes_no_call_and_is_unread(tmp_path):
+    provider = FakeProvider(supports_images=False)
+    result = run(tmp_path, provider, fx.SCANNED)
+    assert len(provider.inputs) == 1 and provider.inputs[0].text  # only the text page
+    assert result.unread_pages == [2] and result.unread_reason == "model cannot read images"
+    assert [r.check_number for r in result.rows] == ["40001", "40002"]
+    assert assess(result) == ("partial", "1 page unread: model cannot read images")
 
 
 @needs_poppler
-def test_scanned_page_is_sent_as_a_png(tmp_path):
-    ex, client = extractor(reply([]), reply([GOOD[0]]))
-    result = run(tmp_path, ex, [fx.CLEAN[0], fx.ScanPage(fx.SCAN_LINES)])
-    assert result.scanned_pages == [2]
-    first, second = (c["messages"][0]["content"] for c in client.calls)
-    assert first[0]["type"] == "text"
-    assert second[0]["type"] == "image"
-    png = base64.b64decode(second[0]["source"]["data"])
-    assert png.startswith(b"\x89PNG") and second[0]["source"]["media_type"] == "image/png"
-    assert result.calls[1].input_kind == "image"
-    assert len(result.rows) == 1  # on an image page the row cannot be checked against text
+def test_image_page_with_vision_is_rendered_and_sent(tmp_path):
+    canned = reply([row("2024-04-03", "40003", "GAMMA PAVING", "2000.00")])
+    provider = FakeProvider(echo, canned)
+    result = run(tmp_path, provider, fx.SCANNED)
+    image = provider.inputs[1]
+    assert image.text is None and image.image_png.startswith(PNG)
+    assert [r.check_number for r in result.rows] == ["40001", "40002", "40003"]
+    # No text layer to check against, so the row is marked.
+    assert result.rows[-1].flags == "image_page"
+    assert result.unread_pages == []
 
 
-def grounded(item, text):
-    return not isinstance(parse_item(item, 1, "a1", "sha", text), str)
+# ---- chunking, truncation, errors -----------------------------------------------------------
 
 
-def test_amounts_and_check_numbers_match_whole_tokens_only():
-    text = "01/05/2024 10234 ACME PAVING $1,500.00"
-    ok = row("2024-01-05", "10234", "ACME PAVING", "1500.00")
-    assert grounded(ok, text)
-    assert grounded(ok, "01/05/2024 10234 ACME PAVING 1500.00")  # no $ or comma in the text
-    assert not grounded({**ok, "amount": "500.00"}, text)  # inside 1500.00 is not a match
-    assert not grounded({**ok, "check_number": "234"}, text)  # nor is part of 10234
-    assert grounded(
-        row("2024-01-05", "10234", "ACME PAVING", "-75.50"), text.replace("1,500.00", "75.50-")
-    )
-    assert grounded(
-        row("2024-01-05", "10234", "ACME PAVING", "-75.50"), text.replace("$1,500.00", "($75.50)")
-    )
+def long_page(n):
+    rows = [(f"01/{i % 28 + 1:02d}/2024", str(20000 + i), f"VENDOR {i}", f"${i + 1}.00")
+            for i in range(n)]  # fmt: skip
+    return [["REGISTER", fx.HEADER, *rows[:n]]]
 
 
-def test_vendor_words_match_whole_words_ignoring_case():
-    text = "01/05/2024 10234 Acme Paving Co. $10.00"
-    assert grounded(row("2024-01-05", "10234", "ACME PAVING CO.", "10.00"), text)
-    assert not grounded(
-        row("2024-01-05", "10234", "ACME", "10.00"), "01/05/2024 10234 ACMEX PAVING $10.00"
-    )
-    assert not grounded(
-        row("2024-01-05", "10234", "ACME", "10.00"), "01/05/2024 10234 ACME-X PAVING $10.00"
-    )
+def test_long_page_is_sent_in_chunks_of_at_most_max_lines(tmp_path):
+    provider = FakeProvider()
+    path = fx.write_pdf(tmp_path / "f.pdf", long_page(60))
+    result = LlmExtractor(provider, wait=wait_none(), max_lines=25).extract_pdf(path, "a1", "s")
+    sizes = [len(p.text.splitlines()) for p in provider.inputs]
+    assert max(sizes) <= 25 and len(sizes) == 3
+    assert [c.chunk for c in result.calls] == [1, 2, 3]
+    assert len(result.rows) == 60 and result.pages_extracted == 1
 
 
-# ---- failures and retries ---------------------------------------------------------------------
+def test_truncated_reply_is_split_in_half_and_retried_once(tmp_path):
+    provider = FakeProvider(reply([], truncated=True))
+    result = run(tmp_path, provider)
+    first, a, b = provider.inputs
+    assert first.text.splitlines() == a.text.splitlines() + b.text.splitlines()
+    assert abs(len(a.text.splitlines()) - len(b.text.splitlines())) <= 1
+    assert [c.truncated for c in result.calls] == [True, False, False]
+    assert len(result.rows) == 5 and result.unread_pages == []
 
 
-def test_rate_limit_is_retried_then_succeeds(tmp_path):
-    ex, client = extractor(
-        api_error(anthropic.RateLimitError, 429),
-        api_error(anthropic.InternalServerError, 503),
-        reply(GOOD),
-    )
-    result = run(tmp_path, ex)
-    assert len(client.calls) == 3 and len(result.rows) == 5
-    assert result.failed_pages == [] and len(result.calls) == 1
+def test_still_truncated_after_the_split_fails_the_page(tmp_path):
+    provider = FakeProvider(
+        reply([], truncated=True), reply([], truncated=True), echo
+    )  # whole chunk, then the first half again, then the second half is fine
+    result = run(tmp_path, provider)
+    assert result.unread_pages == [1] and "truncated" in result.unread_reason
+    assert len(provider.inputs) == 3  # no third level of splitting
+    assert assess(result)[0] == "partial"
 
 
-def test_gives_up_after_three_attempts_and_marks_the_page(tmp_path):
-    errors = [api_error(anthropic.InternalServerError, 500) for _ in range(5)]
-    ex, client = extractor(*errors)
-    result = run(tmp_path, ex)
-    assert len(client.calls) == 3
-    assert result.failed_pages == [1] and result.rows == []
-    assert "failed after 3 attempts" in result.rejects[0].reason
+def test_retryable_errors_are_retried_three_times_then_the_page_fails(tmp_path):
+    boom = RetryableError("503")
+    provider = FakeProvider(boom, boom, boom, default=echo)
+    result = run(tmp_path, provider, [*fx.CLEAN, *fx.CLEAN])
+    assert len(provider.inputs) == 4  # 3 attempts on page 1, 1 call on page 2
+    assert result.unread_pages == [1] and result.pages_extracted == 1
+    assert [c.error is not None for c in result.calls] == [True, False]  # one record per chunk
+    assert "after 3 attempts" in result.calls[0].error
 
 
-def test_client_errors_are_not_retried(tmp_path):
-    ex, client = extractor(api_error(anthropic.BadRequestError, 400), reply(GOOD))
-    with pytest.raises(anthropic.BadRequestError):
-        run(tmp_path, ex)
-    assert len(client.calls) == 1
+def test_a_retryable_error_that_clears_is_not_recorded_as_an_error(tmp_path):
+    provider = FakeProvider(RetryableError("429"), echo)
+    result = run(tmp_path, provider)
+    assert result.unread_pages == [] and [c.error for c in result.calls] == [None]
+
+
+def test_retry_after_is_respected(tmp_path, monkeypatch):
+    slept = []
+    monkeypatch.setattr("tenacity.nap.time.sleep", slept.append)
+    provider = FakeProvider(RetryableError("429", retry_after=7.0), echo)
+    path = fx.write_pdf(tmp_path / "f.pdf", fx.CLEAN)
+    LlmExtractor(provider).extract_pdf(path, "a1", "s")  # the default wait, not wait_none
+    assert slept == [7.0]
+
+
+def test_service_down_for_three_pages_stops_the_file(tmp_path):
+    boom = RetryableError("connection refused")
+    provider = FakeProvider(*[boom] * 12)
+    result = run(tmp_path, provider, [*fx.CLEAN] * 5)
+    assert len(provider.inputs) == 9 and result.error and "3 pages in a row" in result.error
+
+
+def test_fatal_error_mid_file_keeps_earlier_rows_and_calls(manifest, tmp_path):
+    pages = [*fx.CLEAN, fx.CLEAN[0], fx.CLEAN[0]]
+    sha = add_file(manifest, tmp_path, "f.pdf", pages)
+    provider = FakeProvider(echo, ProviderError("HTTP 401: bad key"))
+    summary = run_llm(manifest, extractor(provider))
+    assert len(provider.inputs) == 2  # page 3 was never tried
+    assert status(manifest, sha, "llm_status") == "partial"
+    reason = status(manifest, sha, "llm_reason")
+    assert "bad key" in reason and "stopped" in reason
+    assert count(manifest, "rows_extracted") == 5
+    errors = manifest.con.execute("SELECT page, error FROM llm_calls ORDER BY page").fetchall()
+    assert [p for p, _ in errors] == [1, 2] and errors[0][1] is None and "401" in errors[1][1]
+    assert summary.error and "401" in summary.stopped
+
+
+def test_fatal_error_on_the_first_page_makes_the_file_failed(manifest, tmp_path):
+    sha = add_file(manifest, tmp_path, "f.pdf", fx.CLEAN)
+    summary = run_llm(manifest, extractor(FakeProvider(ProviderError("HTTP 404: no model"))))
+    assert status(manifest, sha, "llm_status") == "failed"
+    assert summary.failed == 1 and count(manifest, "llm_calls") == 1
+
+
+# ---- the quality gate on real pages ---------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "bad_reply",
-    [
-        reply(GOOD, stop="max_tokens"),  # cut off: the rows may be partial
-        reply(GOOD, tool="something_else"),
-        SimpleNamespace(
-            content=[SimpleNamespace(type="text", text="Sorry, no.")],
-            stop_reason="end_turn",
-            model="m",
-            usage=SimpleNamespace(input_tokens=5, output_tokens=5),
-        ),  # fmt: skip
-    ],
+    "name", ["potter_last.pdf", "cass_claims_07_last.pdf", "cass_claims_02_p1-2.pdf"]
 )
-def test_unusable_reply_is_a_failed_page_not_empty_success(tmp_path, bad_reply):
-    result = run(tmp_path, extractor(bad_reply)[0])
-    assert result.failed_pages == [1] and result.rows == []
-    assert result.rejects[0].reason.startswith("no usable reply")
-    assert len(result.calls) == 1  # the call was made and paid for
+def test_gate_reconciles_with_a_model_that_reads_like_the_text_method(manifest, name):
+    path = REAL / name
+    sha = "sha-" + name
+    text = extract_pdf(path, "a1", sha)
+    by_page: dict[int, list] = {}
+    for r in text.rows:
+        by_page.setdefault(r.page, []).append(r)
 
+    def model(page: PageInput) -> ProviderReply:
+        """A perfect model: returns each row the text method read that is on these lines."""
+        facts = [_Facts(t) for t in page.text.splitlines()]
+        used: set[int] = set()
+        out = []
+        for r in by_page.get(page.page, []):
+            at = find_line(facts, r.check_number, r.amount, r.payment_date, used)
+            if at is not None:
+                used.add(at)
+                out.append(row(r.payment_date.isoformat(), r.check_number, r.vendor_name,
+                               str(r.amount)))  # fmt: skip
+        return reply(out)
 
-# ---- runner and staging -----------------------------------------------------------------------
-
-
-def test_run_llm_stages_rows_calls_and_status(manifest, tmp_path):
-    sha = add_file(manifest, tmp_path, "clean.pdf", fx.CLEAN)
-    ex, _ = extractor(reply([*GOOD, row("2024-01-11", "1", "NOPE", "1.00")], "130684.66"))
-    summary = run_llm(manifest, ex)
-    assert (summary.files, summary.rows, summary.rejects) == (1, 5, 1)
-    assert (summary.input_tokens, summary.output_tokens) == (100, 20)
-    assert status(manifest, sha, "llm_status") == "done"
-    assert status(manifest, sha) is None
-    assert manifest.con.execute(
-        "SELECT extract_method, input_kind, model, input_tokens, output_tokens FROM llm_calls"
-    ).fetchall() == [("llm", "text", "fake-model-1", 100, 20)]
-    sql = "SELECT printed_total, pages_extracted FROM file_extracts"
-    assert manifest.con.execute(sql).fetchone() == (
-        D("130684.66"), 1,
+    manifest.add(
+        url="http://x/" + name, agency_id="a1", sha256=sha, content_type="pdf",
+        size_bytes=1, etag=None, last_modified=None, raw_path=path,
     )  # fmt: skip
-    reasons = manifest.con.execute("SELECT reason, extract_method FROM rows_rejected").fetchall()
-    assert reasons == [("amount and check_number and vendor_name not found in page text", "llm")]
+    run_text(manifest)
+    summary = run_llm(manifest, extractor(FakeProvider(default=model)))
+    assert summary.rows == len(text.rows)
+    assert status(manifest, sha, "llm_status") == status(manifest, sha)  # same verdict
+    llm_keys = set(
+        manifest.con.execute(
+            "SELECT check_number, payment_date, amount FROM rows_extracted "
+            "WHERE extract_method = 'llm'"
+        ).fetchall()
+    )
+    assert llm_keys == keys(text.rows)
 
 
-def test_run_llm_is_idempotent_and_force_keeps_the_call_log(manifest, tmp_path):
-    add_file(manifest, tmp_path, "clean.pdf", fx.CLEAN)
-    ex, client = extractor(reply(GOOD), reply(GOOD))
-    run_llm(manifest, ex)
-    assert run_llm(manifest, ex).files == 0 and len(client.calls) == 1
-    run_llm(manifest, ex, force=True)
-    assert len(client.calls) == 2
-    assert count(manifest, "rows_extracted") == 5  # replaced, not doubled
-    assert count(manifest, "llm_calls") == 2  # both calls were paid for
+def test_a_model_that_drops_rows_fails_the_total_check(manifest, tmp_path):
+    sha = add_file(manifest, tmp_path, "v.pdf", fx.VOIDS)
+    run_text(manifest)
+
+    def lossy(page):
+        full = echo(page)
+        full.data["rows"] = full.data["rows"][:-1]  # forgets the last payment
+        return full
+
+    run_llm(manifest, extractor(FakeProvider(default=lossy)))
+    assert status(manifest, sha, "llm_status") == "suspect"
+    assert "total mismatch" in status(manifest, sha, "llm_reason")
 
 
-def test_run_llm_marks_partial_when_a_page_fails(manifest, tmp_path):
-    sha = add_file(manifest, tmp_path, "wrapped.pdf", fx.WRAPPED)
-    page1 = [row("2024-02-01", "20002", "BAKER & TAYLOR", "310.25")]
-    errors = [api_error(anthropic.RateLimitError, 429) for _ in range(3)]
-    ex, _ = extractor(reply(page1), *errors)
-    summary = run_llm(manifest, ex)
+# ---- which pages are read -------------------------------------------------------------------
+
+
+def test_pages_option_reads_only_those_pages_and_the_file_is_partial(manifest, tmp_path):
+    sha = add_file(manifest, tmp_path, "f.pdf", [*fx.CLEAN, *fx.CLEAN, *fx.CLEAN])
+    provider = FakeProvider()
+    run_llm(manifest, extractor(provider), pages={2})
+    assert [p.page for p in provider.inputs] == [2]
     assert status(manifest, sha, "llm_status") == "partial"
-    assert (summary.rows, summary.pages_read) == (1, 1)
-    assert manifest.con.execute("SELECT pages, pages_extracted FROM file_extracts").fetchone() == (
-        2, 1,
+    assert status(manifest, sha, "llm_reason") == "sampled 1 of 3 pages"
+    assert manifest.con.execute("SELECT DISTINCT page FROM row_sources").fetchall() == [(2,)]
+
+
+def test_limit_pages_is_a_hard_cap_over_the_whole_run(manifest, tmp_path):
+    a = add_file(manifest, tmp_path, "a.pdf", [*fx.CLEAN] * 3, url="http://x/a.pdf")
+    b = add_file(manifest, tmp_path, "b.pdf", [*fx.CLEAN] * 3, url="http://x/b.pdf")
+    provider = FakeProvider()
+    summary = run_llm(manifest, extractor(provider), limit_pages=4)
+    assert len(provider.inputs) == 4
+    assert status(manifest, a, "llm_status") == "done"  # all 3 of its pages fit
+    assert status(manifest, b, "llm_status") == "partial"  # 1 of 3
+    assert status(manifest, b, "llm_reason") == "sampled 1 of 3 pages"
+    assert summary.pages == 4
+    again = run_llm(manifest, extractor(provider), limit_pages=2, force=True)
+    assert again.pages == 2
+
+
+def test_files_after_the_limit_are_left_untouched(manifest, tmp_path):
+    a = add_file(manifest, tmp_path, "a.pdf", [*fx.CLEAN] * 2, url="http://x/a.pdf")
+    b = add_file(manifest, tmp_path, "b.pdf", [*fx.CLEAN] * 2, url="http://x/b.pdf")
+    summary = run_llm(manifest, extractor(FakeProvider()), limit_pages=2)
+    assert status(manifest, a, "llm_status") == "done"
+    assert status(manifest, b, "llm_status") is None
+    assert summary.stopped.startswith("page limit") and not summary.error
+
+
+def test_only_suspect_selects_files_the_text_method_doubted(manifest, tmp_path):
+    clean = add_file(manifest, tmp_path, "c.pdf", fx.CLEAN, url="http://x/c.pdf")
+    scan = add_file(manifest, tmp_path, "s.pdf", fx.SCANNED, url="http://x/s.pdf")
+    bad = add_file(manifest, tmp_path, "b.pdf", fx.BAD_LINES, url="http://x/b.pdf")
+    run_text(manifest)
+    assert status(manifest, clean) == "done"
+    assert status(manifest, scan) == "partial" and status(manifest, bad) == "suspect"
+    run_llm(manifest, extractor(FakeProvider(supports_images=False)), only_suspect=True)
+    assert status(manifest, clean, "llm_status") is None
+    assert status(manifest, scan, "llm_status") == "partial"
+    assert status(manifest, bad, "llm_status") is not None
+
+
+def test_llm_never_picks_up_skipped_or_duplicate_files(manifest):
+    for sha, st in (("s1", "skipped"), ("s2", "duplicate"), ("s3", "suspect"), ("s4", None)):
+        manifest.add(
+            url="http://x/" + sha, agency_id="a1", sha256=sha, content_type="pdf", size_bytes=1,
+            etag=None, last_modified=None, raw_path=Path("x"),
+        )  # fmt: skip
+        manifest.set_status("http://x/" + sha, sha, "extract_status", st) if st else None
+    got = {f.sha256 for f in manifest.files_to_extract(None, True, status_col="llm_status")}
+    assert got == {"s3", "s4"}
+    got = {f.sha256 for f in manifest.files_to_extract(None, False, status_col="llm_status")}
+    assert got == {"s3", "s4"}
+
+
+def test_rerun_appends_llm_calls_and_replaces_rows(manifest, tmp_path):
+    add_file(manifest, tmp_path, "f.pdf", fx.CLEAN)
+    run_llm(manifest, extractor(FakeProvider()), run_id="run-1")
+    run_llm(manifest, extractor(FakeProvider()), run_id="run-2", force=True)
+    assert count(manifest, "rows_extracted") == 5 and count(manifest, "row_sources") == 5
+    assert manifest.con.execute(
+        "SELECT run_id, count(*) FROM llm_calls GROUP BY 1 ORDER BY 1"
+    ).fetchall() == [("run-1", 1), ("run-2", 1)]
+
+
+def test_cost_is_computed_only_when_both_prices_are_set(manifest, tmp_path):
+    add_file(manifest, tmp_path, "f.pdf", fx.CLEAN)
+    run_llm(manifest, extractor(FakeProvider(reply([], tokens=(2_000_000, 1_000_000)))))
+    assert manifest.con.execute("SELECT cost_usd FROM llm_calls").fetchone() == (None,)
+    summary = run_llm(
+        manifest, extractor(FakeProvider(reply([], tokens=(2_000_000, 1_000_000)))),
+        force=True, price_in=D("3"), price_out=D("15"),
     )  # fmt: skip
+    costs = manifest.con.execute("SELECT cost_usd FROM llm_calls ORDER BY created_at").fetchall()
+    assert costs[-1] == (D("21.000000"),) and summary.cost == D("21")
+    assert "cost_usd=21.0000" in summary.line()
+    assert "input_tokens=2000000 output_tokens=1000000" in summary.line()
 
 
-def test_run_llm_marks_failed_on_a_fatal_error(manifest, tmp_path):
-    sha = add_file(manifest, tmp_path, "clean.pdf", fx.CLEAN)
-    ex, _ = extractor(api_error(anthropic.AuthenticationError, 401))
-    summary = run_llm(manifest, ex)
-    assert summary.failed == 1 and status(manifest, sha, "llm_status") == "failed"
-    assert count(manifest, "rows_extracted") == 0
+def test_text_method_alone_needs_neither_extra(tmp_path):
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['anthropic'] = None; sys.modules['pytesseract'] = None; "
+        "sys.modules['pdf2image'] = None; "
+        "from crp.extract.runner import run_text; import crp.cli; "
+        "assert 'crp.extract.llm' not in sys.modules and 'crp.extract.ocr' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def four_pages():
-    return [
-        [fx.HEADER, (f"04/0{n}/2024", f"4000{n}", f"VENDOR {n}", "$5.00")] for n in (1, 2, 3, 4)
-    ]
+# ---- the CLI --------------------------------------------------------------------------------
 
 
-def test_calls_made_before_a_failure_are_kept(manifest, tmp_path):
-    sha = add_file(manifest, tmp_path, "four.pdf", four_pages())
-    fatal = api_error(anthropic.BadRequestError, 400)  # not retryable: stops the file on page 3
-    ex, client = extractor(reply([], tokens=(100, 20)), reply([], tokens=(110, 22)), fatal)
-    summary = run_llm(manifest, ex)
-    assert summary.failed == 1 and status(manifest, sha, "llm_status") == "failed"
-    assert len(client.calls) == 3
-    assert manifest.con.execute("SELECT page FROM llm_calls ORDER BY page").fetchall() == [
-        (1,), (2,),
-    ]  # fmt: skip
-    assert count(manifest, "rows_extracted") == 0 and count(manifest, "file_extracts") == 0
-    assert (summary.input_tokens, summary.output_tokens) == (210, 42)
-
-
-def test_calls_are_recorded_as_each_one_returns(tmp_path):
-    seen = []
-    ex, _ = extractor(reply([]), reply([]), api_error(anthropic.BadRequestError, 400))
-    path = fx.write_pdf(tmp_path / "f.pdf", four_pages())
-    with pytest.raises(anthropic.BadRequestError):
-        ex.extract_pdf(path, "a1", "sha-f", seen.append)
-    assert [c.page for c in seen] == [1, 2]
-
-
-def test_a_failed_file_that_is_run_again_adds_its_new_calls_to_the_old(manifest, tmp_path):
-    add_file(manifest, tmp_path, "four.pdf", four_pages())
-    fatal = api_error(anthropic.BadRequestError, 400)
-    run_llm(manifest, extractor(reply([]), fatal)[0])
-    ok = extractor(*[reply([]) for _ in range(4)])[0]
-    assert run_llm(manifest, ok, force=True).failed == 0
-    assert count(manifest, "llm_calls") == 1 + 4  # the first run's call was paid for too
-
-
-# ---- settings and CLI -------------------------------------------------------------------------
-
-
-def test_prices_come_from_the_environment_and_blank_means_none(monkeypatch, tmp_path):
-    from crp.config import get_settings
+def cli_env(tmp_path, monkeypatch, provider):
+    from crp.extract import llm
 
     monkeypatch.chdir(tmp_path)
-    for name in ("LLM_PRICE_IN_PER_MTOK", "LLM_PRICE_OUT_PER_MTOK", "LLM_MODEL"):
-        monkeypatch.delenv(name, raising=False)
-    s = get_settings(require_email=False)
-    assert s.llm_price_in_per_mtok is None and s.llm_price_out_per_mtok is None
-    monkeypatch.setenv("LLM_PRICE_IN_PER_MTOK", "3.5")
-    monkeypatch.setenv("LLM_PRICE_OUT_PER_MTOK", "")
-    monkeypatch.setenv("LLM_MODEL", "some-model")
-    s = get_settings(require_email=False)
-    assert (s.llm_price_in_per_mtok, s.llm_price_out_per_mtok) == (D("3.5"), None)
-    assert s.llm_model == "some-model"
+    monkeypatch.setenv("LLM_MODEL", "fake-model-1")
+    monkeypatch.setattr(llm, "make_provider", lambda settings: provider)
+    m = Manifest("data/state.duckdb")
+    add_file(m, tmp_path, "f.pdf", [*fx.CLEAN] * 3)
+    m.close()
 
 
-def test_cli_llm_needs_a_model_and_a_key(monkeypatch, tmp_path):
+def test_cli_extract_llm_pages_and_summary_line(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from crp.cli import app
+
+    provider = FakeProvider()
+    cli_env(tmp_path, monkeypatch, provider)
+    out = CliRunner().invoke(app, ["extract", "--method", "llm", "--pages", "1-2,3"])
+    assert out.exit_code == 0, out.output
+    assert "provider=fake model=fake-model-1 calls=3" in out.output
+    assert "input_tokens=300 output_tokens=60" in out.output
+    out = CliRunner().invoke(app, ["extract", "--method", "llm", "--force", "--limit-pages", "1"])
+    assert out.exit_code == 0 and "rows=5" in out.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--pages", "x"], ["--pages", "3-1"], ["--pages", "0"], ["--limit-pages", "0"],
+        ["--dpi", "100"], ["--force", "--retry-failed"],
+    ],
+)  # fmt: skip
+def test_cli_rejects_bad_options(tmp_path, monkeypatch, args):
+    from typer.testing import CliRunner
+
+    from crp.cli import app
+
+    cli_env(tmp_path, monkeypatch, FakeProvider())
+    assert CliRunner().invoke(app, ["extract", "--method", "llm", *args]).exit_code == 2
+
+
+def test_cli_pages_only_for_llm(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from crp.cli import app
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("LLM_MODEL", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    out = CliRunner().invoke(app, ["extract", "--method", "llm"])
-    assert out.exit_code != 0 and "LLM_MODEL" in out.output
-    assert "environment variable" in out.output
-    monkeypatch.setenv("LLM_MODEL", "m")
-    with pytest.raises(SystemExit, match="ANTHROPIC_API_KEY in .env or as an environment variable"):
-        make_extractor("m")
+    assert CliRunner().invoke(app, ["extract", "--method", "text", "--pages", "1"]).exit_code == 2

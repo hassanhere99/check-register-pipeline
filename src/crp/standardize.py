@@ -1,4 +1,4 @@
-"""Vendor name normalisation (decision 38). vendor_name_raw is never touched, this makes a copy.
+"""Vendor name normalisation (decision 56). vendor_name_raw is never touched, this makes a copy.
 
 The two lists below are the whole rulebook. To change what counts as the same vendor, edit them.
 """
@@ -8,10 +8,8 @@ import re
 # Dropped only from the end of a name. "ACME CO PAVING" keeps its CO.
 LEGAL_SUFFIXES = (
     ("INC",), ("LLC",), ("L", "L", "C"), ("CO",), ("CORP",), ("CORPORATION",), ("COMPANY",),
-    ("LTD",), ("LP",), ("LLP",), ("PC",), ("PLLC",),
+    ("LTD",), ("LP",), ("LLP",), ("PC",), ("PLLC",), ("NA",),  # NA: "WELLS FARGO BANK, N.A."
 )  # fmt: skip
-# A register marks a voided check by printing VOID after the name. That is not part of the vendor.
-VOID_WORDS = ("VOID", "VOIDED")
 # Expanded anywhere in the name, as whole words.
 ABBREVIATIONS = {
     "SVCS": "SERVICES",
@@ -26,27 +24,32 @@ _DELETE = re.compile(r"[.'`’]")  # "L.L.C." -> "LLC", "O'BRIEN" -> "OBRIEN", n
 _KEEP = re.compile(r"[^A-Z0-9& ]")  # everything else that is not a letter, digit, & or space
 
 
-def _tokens(name: str) -> list[str]:
+TRUNCATED = "vendor_truncated"  # row flag set by the extractor when the register cut the name
+
+
+def is_truncated(flags: str | None) -> bool:
+    return TRUNCATED in (flags or "").split(",")
+
+
+def _tokens(name: str, expand: bool = True) -> list[str]:
     s = _DELETE.sub("", name.upper())
     s = _KEEP.sub(" ", s).replace("&", " AND ")
-    return [ABBREVIATIONS.get(t, t) for t in s.split()]
+    tokens = s.split()
+    return [ABBREVIATIONS.get(t, t) for t in tokens] if expand else tokens
 
 
-def has_void_token(name: str) -> bool:
-    """True when the name ends with a standalone VOID or VOIDED ("BETA ELECTRIC (VOID)")."""
-    tokens = _tokens(name)
-    return bool(tokens) and tokens[-1] in VOID_WORDS
+def normalize_vendor(name: str, flags: str | None = None) -> str:
+    """Uppercase, no punctuation, "&" as AND, abbreviations expanded, legal suffix removed.
 
-
-def normalize_vendor(name: str) -> str:
-    """Uppercase, no punctuation, "&" as AND, abbreviations expanded, VOID and legal suffix removed.
-
-    A trailing VOID or VOIDED comes off first, then the legal suffixes. A name that is only
-    a suffix ("LLC") or only VOID keeps it, so no vendor ends up with an empty name.
+    A name that is only a suffix ("LLC") keeps it, so no vendor ends up with an empty name.
+    A name the register cut short (flag vendor_truncated) gets only the punctuation and case
+    steps. Its last word is a fragment: "TEXAS ASSOCIATION OF CO" ends in the start of
+    "COUNTIES", not in the suffix CO, and "TEXAS DEPT OF STATE HEA" must not grow when DEPT is
+    expanded, or it would no longer be a prefix of the full name (decision 56).
     """
+    if is_truncated(flags):
+        return " ".join(_tokens(name, expand=False))
     tokens = _tokens(name)
-    if len(tokens) > 1 and tokens[-1] in VOID_WORDS:
-        tokens = tokens[:-1]
     stripped = True
     while stripped:
         stripped = False

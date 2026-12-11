@@ -1,111 +1,279 @@
 # check-register-pipeline
 
-A pipeline that turns the check registers (lists of payments) published by US local governments into one table of payments in BigQuery. It crawls the PDFs, extracts the rows three ways (text layer, OCR, an LLM), checks them against the totals printed on the registers, scores the methods against a hand-typed gold set, groups vendor name variants, and loads the result. This is a learning project, built to understand the problem and to explain each decision in `docs/decisions.md`.
+Small end-to-end pipeline for US local government spending data. It crawls the check registers
+(lists of payments) that local governments publish as PDFs, reads the rows out of them, checks
+them against the totals printed on the registers, scores the extraction methods against a
+hand-typed gold set, groups vendor-name variants, and writes the result as Parquet files that
+DuckDB can query on your machine. Loading the same tables into BigQuery is optional. It is a
+learning project: every design choice, with the options that were rejected, is in
+`docs/decisions.md`.
 
-## Pipeline
+## Quick start
 
-1. Crawl: `uv run crp crawl` saves new files from `sources.csv` under `data/raw/` and records them in `data/state.duckdb`.
-2. Extract from the text layer: `uv run crp extract --method text`.
-3. Extract scanned pages and compare methods:
-   - `uv run crp extract --method ocr`
-   - `uv run crp extract --method llm`
-   - `uv run crp validate` flags rows and files that fail checks, including the printed total.
-4. Evaluate: `uv run crp eval` scores each method against `data/gold/gold_rows.csv` and writes a table and a mismatch list to `data/eval/`.
-5. Finalize and match:
-   - `uv run crp finalize` picks the rows for each page (text first, then OCR, then the LLM), checks the file against its printed total and writes `rows_final`.
-   - `uv run crp match` groups vendor name variants into vendors.
-   - `uv run crp agencies check` checks `agencies.csv` against the sources and the rows.
-6. Export and load:
-   - `uv run crp export` writes one row per payment to `data/export/*.parquet`, and prints the match scope (`agency` or `global`) that built the vendor tables. It is also a column on every payment, `vendor_scope`.
-   - `uv run crp load` replaces the BigQuery tables with load jobs.
-   - `uv run crp load --dry-run` prints what would be loaded and touches nothing.
-
-Each command only reads what the earlier ones wrote, so a stage can be re-run on its own.
-
-## What is loaded
-
-`payments` has one row per payment: `row_id`, `agency_id`, `agency_name`, `payment_date`, `check_number`, `vendor_id`, `vendor_scope`, `vendor_name_raw`, `vendor_canonical`, `amount`, `description`, `chosen_method`, `final_status`, `validation_flags`, `is_void`, `source_sha256`, `n_source_files`, `loaded_at`. `validation_flags` lists the row checks a payment failed (`amount_nonzero`, `date_plausible`, `check_number_pattern`, `vendor_present`), comma-separated, and is empty when it passed all of them. `is_void` is true when the amount is negative or the vendor name ended in VOID. Flagged and void rows are loaded, not dropped. `vendors` and `vendor_aliases` hold the vendor groups.
-
-## Setup
-
-You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), and two system programs for OCR: tesseract and poppler.
+You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). Nothing below needs a cloud
+account or an API key.
 
 ```
-# Debian/Ubuntu
-sudo apt install tesseract-ocr poppler-utils
-# macOS
-brew install tesseract poppler
-
 uv sync
-cp .env.example .env
-```
-
-Fill in `.env` (it is gitignored):
-
-| Key | Used by | Notes |
-| --- | --- | --- |
-| `CONTACT_EMAIL` | crawl | Goes into the User-Agent so a site owner can reach a person. Crawl refuses to start without it. |
-| `ANTHROPIC_API_KEY` | `extract --method llm` | |
-| `LLM_MODEL` | `extract --method llm` | The model id as written in the provider's model list. |
-| `LLM_PRICE_IN_PER_MTOK`, `LLM_PRICE_OUT_PER_MTOK` | eval | Dollars per million tokens, from the provider's pricing page. Blank means no cost figures. |
-| `MERGE_AT`, `REVIEW_AT` | match | Optional. Vendor name similarity, 0-100. Defaults 92 and 80. |
-| `GCP_PROJECT` | load | Your Google Cloud project id. |
-| `BQ_DATASET`, `BQ_LOCATION` | load | Optional. Defaults `check_registers` and `US`. |
-| `BQ_PARTITIONING` | load | Optional. `none` (default) or `month`. Use `month` only with billing on, see below. |
-
-### BigQuery sandbox and login
-
-The load is written for the BigQuery sandbox: a Google Cloud project with no billing account. The sandbox has no DML (no INSERT, UPDATE, MERGE or DELETE) and no streaming, so `crp load` only uses load jobs, and tables expire after 60 days.
-
-Partitioning is off by default for that reason. In the sandbox a partition expires 60 days after its own date, not after the load, so a table partitioned on `payment_date` would lose every payment older than 60 days as it loads. `payments` is clustered by `agency_id` and `vendor_id` instead. Set `BQ_PARTITIONING=month` only once billing is enabled and the table is big enough for pruning to matter. To switch modes, drop the payments table first (`bq rm -t project.dataset.payments`), and `crp load` refuses to run until you do. After each load it compares BigQuery's row counts with the export and exits with an error if any table has fewer rows. Details in decision 48.
-
-1. Create a project in the Google Cloud console and open BigQuery in it. Do not add billing.
-2. Install the [gcloud CLI](https://cloud.google.com/sdk/docs/install) and run `gcloud auth application-default login`. The client library finds those credentials on its own. No key file is used or needed, and none should ever go in this repo.
-3. Set `GCP_PROJECT` in `.env`.
-4. Run `uv run crp load --dry-run`, then `uv run crp load`. The dataset is created if it is missing.
-
-Example queries are in `sql/`. Run each with `bq query --dry_run` first to see the bytes scanned.
-
-## The gold set
-
-Extraction accuracy is only known against rows typed by hand from the real PDFs. Label about 50 rows, including hard cases on purpose (a scan, a wrapped vendor, a page break, a void). The steps are in [data/gold/README.md](data/gold/README.md). Run `crp eval` after labelling, and read the mismatch file against the PDF before changing any code.
-
-## Run it end to end
-
-```
-uv run crp crawl
+cp .env.example .env            # then set CONTACT_EMAIL (it goes into the crawler User-Agent)
+uv run crp crawl                # save the PDFs from sources.csv under data/raw/
 uv run crp extract --method text
-uv run crp extract --method ocr
-uv run crp extract --method llm
-uv run crp validate
-uv run crp eval
-uv run crp finalize
-uv run crp match
-uv run crp agencies check
-uv run crp export
-uv run crp load --dry-run
+uv run crp finalize             # one row per distinct payment -> rows_final
+uv run crp match                # group vendor-name variants -> vendors
+uv run crp export               # data/export/*.parquet
+uv run crp query sql/spend_by_vendor.sql
+```
+
+Each command reads only what the earlier ones wrote, so a stage can be re-run on its own. Run
+`finalize` and then `match` again after any extraction change: `finalize` empties the vendor
+tables, and `export` stops with a message if `match` has not run since. The stages are described
+below; `uv run crp --help` lists every command. Loading into BigQuery (optional) is stage 6.
+
+## Stage 1: crawl
+
+```
+uv run crp crawl         # all sources in sources.csv
+uv run crp crawl --agency potter_tx
+uv run pytest
+uv run ruff check .
+```
+
+The crawler saves files under `data/raw/<agency_id>/<sha256>.<ext>` and records them in
+`data/state.duckdb` (table `files`). On a second run each known file is revalidated with its
+ETag / Last-Modified, so an unchanged file comes back as a 304 or as bytes already in the manifest
+and nothing new is stored. Index pages are fetched in full every run. Design choices are in
+`docs/decisions.md`.
+
+The summary line ends with counters: `skipped` (robots.txt disallows it, or the file is not the
+type its link said), `robots_unreadable` (robots.txt could not be read, so that host was not
+crawled this run), `failed` (errors after retries) and `offhost_links`. Only `failed` makes the
+command exit with code 1.
+
+`sources.csv` lists the pages to crawl. Rows with `verified=no` were found by search and have not
+been fetched by a human yet. Check them before relying on them.
+If an index page links to files on another host, add that host to the `file_hosts` column
+(semicolon-separated). The crawl summary shows `offhost_links` when such links were seen.
+
+## Stage 2: extract
+
+```
+uv run crp extract --method text                  # PDFs in the manifest with no extract_status
+uv run crp extract --method text --agency potter_tx
+uv run crp extract --method text --force          # redo every file
+uv run crp extract --method text --retry-failed   # redo only files marked failed or suspect
+```
+
+Rows go to `rows_extracted` and unparsed lines to `rows_rejected` in `data/state.duckdb`.
+The layout of each file is detected from its header row (Cass County Claims List, Potter County
+register; anything else uses the generic line parser). The optional `layout` column in
+`sources.csv` forces one. Each file ends with one status in `files.extract_status`, and
+`files.extract_reason` says why when it is not `done`:
+
+- `done`: rows found, at most 10% rejected lines, and the rows add up to the printed total.
+- `suspect`: rows are staged, but the reject ratio or the total check failed. Look at the reason.
+- `failed`: no rows, or an error (corrupt PDF, database error). `--retry-failed` redoes it.
+- `partial`: pages with no text layer were skipped, left for OCR.
+- `skipped`: a recognised layout that is not extracted on purpose (Cass County Raw register).
+- `duplicate`: same text as another file, nothing staged.
+
+## Stage 2b: OCR, LLM and validate
+
+Three methods write the same staging tables, each under its own `extract_method`, so they can be
+compared. `text` is the main path. `ocr` and `llm` are for files the text method doubted and for
+measuring how good they are (decisions 37 to 40).
+
+```
+uv sync --extra ocr --extra anthropic   # only what you use; text needs neither
+uv run crp extract --method ocr                    # files whose text status is partial/suspect/failed
+uv run crp extract --method ocr --force --agency potter_tx --dpi 300
+uv run crp extract --method llm --only-suspect     # same selection, with a model
+uv run crp extract --method llm --pages 1-3,7 --limit-pages 20
+uv run crp validate --method text
+```
+
+**ocr** renders each page at `--dpi` (300), reads word boxes with tesseract (needs the
+`tesseract` program and `pdftoppm`/poppler on PATH) and parses them with the same layout
+profiles as the text method. It reads every page, not only scanned ones. Its status is
+`files.ocr_status`, with `ocr_reason`; seconds per page are in `ocr_pages`.
+
+**llm** sends a page's text lines (30 per call) to a model, or a page image if the page has no
+text and the model can read images, and keeps only rows it can find on one printed line of the
+page (check number, amount and date together). The printed total is never taken from the model.
+Status is `files.llm_status` / `llm_reason`; every call is in `llm_calls`. A file whose pages were
+not all read is `partial` ("sampled 3 of 28 pages", "2 pages unread: model cannot read images").
+`--pages` picks pages of each file, `--limit-pages N` stops the whole run after N pages. The
+summary line shows provider, model, calls and tokens (and cost if you set the prices).
+
+Choose the provider in `.env` (see `.env.example` for every variable):
+
+```
+LLM_PROVIDER=ollama          # anthropic | ollama | openai
+LLM_MODEL=llama3.2:3b        # required for llm runs
+```
+
+- `ollama`: a local server (default `http://localhost:11434`, set `LLM_BASE_URL` for another).
+  No key. Vision is off unless you set `LLM_VISION=true` for a model that reads images. A
+  CPU-only local model can take minutes per call: sample with `--pages` and `--limit-pages`
+  first, and raise `LLM_TIMEOUT_SECONDS` if needed.
+- `openai`: `LLM_API_KEY` (or `OPENAI_API_KEY`); `LLM_BASE_URL` can point at any OpenAI-style server.
+- `anthropic`: needs `uv sync --extra anthropic`; `LLM_API_KEY` (or `ANTHROPIC_API_KEY`).
+
+`crp validate [--method m]` flags suspicious rows (zero amount that is not a void, implausible
+date, odd check number, no vendor) and files whose check numbers go down too often. It only writes
+`validation_results`; it never changes a row. The sum against the printed total is not here: it is
+part of the status of each file (decision 32).
+
+## Stage 4: evaluate
+
+```
+uv run crp eval                                   # every method, data/gold/gold_rows.csv
+uv run crp eval --method text --method llm
+uv run crp eval --gold path/to/other_gold.csv
+uv run crp gold draft --file <sha or prefix> --page 3 --page 9
+uv run crp gold check
+```
+
+`crp eval` compares each method with a hand-typed gold set, only on the pages that appear in it
+and that the method actually processed (decision 44). The table is printed and written to
+`data/eval/eval_<timestamp>.csv`; every disagreement (missing row, extra row, wrong field) goes
+to `data/eval/mismatches_<timestamp>.csv`. Columns: recall (found), strict recall (all four
+fields right), precision, per-field accuracy, voids (scored apart), and a cost per page in the
+unit each method really uses (decision 47: dollars from `cost_usd` or tokens times the prices in
+`.env`; seconds for local models with no prices; seconds for OCR). Under the table: files that
+were skipped, duplicates, unread pages, and the tiered estimate (decision 48): files whose text
+status is partial, suspect or failed go to the LLM, the rest stay text, with the routed share of
+pages taken from the whole corpus and accuracy from the gold pages.
+
+To build the gold set (details in `data/gold/README.md`, plan in `data/gold/pages_plan.csv`):
+
+1. Run `crp extract --method text` (and `ocr` / `llm` if you compare them), then `crp validate`.
+2. `crp gold draft` pre-fills a CSV per page from raw `pdftotext`, never from our parser
+   (decision 53). Check every field against the PDF, fix it, remove `UNVERIFIED`, and append the
+   rows to `data/gold/gold_rows.csv`. Label every payment line on a page, or none of it.
+3. Copy values exactly as printed (Cass cuts vendors at 23 characters, copy the cut), amounts
+   with 2 decimals. A void is the printed amount with `void` in notes (decision 50).
+4. `crp gold check` lists bad lines and, where the page prints a total under each check
+   (Potter), whether your rows add up to it.
+5. Run `crp eval`, then read the mismatch CSV against the PDF before changing any code.
+
+## Stage 5: finalize and match
+
+```
+uv run crp finalize                  # one method per file -> rows_final, with payee_kind
+uv run crp match                     # vendors, aliases and review pairs, inside each agency
+uv run crp match --scope global      # also merge the same name across agencies
+uv run crp agencies check            # agencies.csv against sources.csv and rows_final
+```
+
+`finalize` picks one method per file from the quality gate's statuses (the first of text, ocr,
+llm that is `done`, else the best of `suspect`, `partial`; `skipped`, `duplicate` and `failed`
+files add nothing) and writes one row per distinct payment to `rows_final` (decision 55). A row
+is `verified` when its file is `done` and the register printed a total, otherwise `unverified`.
+Which files hold a row stays in `row_sources`. It prints counts and totals by agency, status and
+`payee_kind`. `payee_kind` (vendor, payroll, tax_benefit, government) comes from the editable
+`payee_kinds.csv` (decision 63): payroll lines are tagged, never removed, so totals do not change.
+
+`match` fills `vendors`, `vendor_aliases`, `vendor_review_pairs` and `rows_final.vendor_id`.
+Vendor ids are kept in `vendor_ids` across runs, so they do not change when counts change
+(decision 61). Similarity thresholds are `MERGE_AT` and `REVIEW_AT` in `.env`. Cut vendor names
+(`vendor_truncated`) that are a prefix of another name are listed for review, never merged
+(decision 64). Run `finalize` before `match`, and again after any extraction change.
+
+Before trusting the thresholds, read 20 rows of `vendor_review_pairs` and 20 vendors with more
+than one alias in `vendor_aliases`, and move `MERGE_AT` and `REVIEW_AT` only after that.
+
+## Stage 6: export, query, load
+
+```
+uv run crp export                    # data/export/<table>.parquet
+uv run crp export --format csv       # the same tables as CSV instead
+uv run crp query sql/top_vendors_across_agencies.sql
+uv run crp query sql/spend_by_vendor.sql --limit 50
+uv sync --extra bigquery             # only for crp load
+uv run crp load --dry-run            # export Parquet, print the plan, send nothing
 uv run crp load
 ```
 
-Before trusting `MERGE_AT` and `REVIEW_AT`, read 20 rows of `vendor_review_pairs` and 20 vendors with more than one alias in `vendor_aliases`.
+`export` writes five tables, each from the final tables in `state.duckdb` (decisions 65 to 67):
 
-Tests use synthetic data and no network: `uv run pytest` and `uv run ruff check .`
+| Table | One row per | Notes |
+| --- | --- | --- |
+| `payments` | distinct payment | `rows_final` as it is, plus `agency_name` and `vendor_canonical`. `n_sources` is the number of files that printed the payment, `final_status` is `verified` or `unverified`, `payee_kind` is vendor, payroll, tax_benefit or government. `amount` is exact (DECIMAL(18,2), BigQuery NUMERIC), never a float. |
+| `payment_sources` | payment and file that printed it | `row_id`, `extract_method`, `source_sha256`, `page`, `url`. How to get from a payment to its PDF. |
+| `vendors` | vendor | `canonical_name`, `n_aliases`, `n_rows`, `total_amount`, `payee_kind`. |
+| `vendor_aliases` | name variant | `vendor_name_norm` to `vendor_id`, with `n_rows`. |
+| `vendor_review_pairs` | pair left apart | Names `match` did not merge; a person decides. |
 
-## Results
+`payments` is not deduplicated again on export: a year-to-date register repeats earlier payments
+in every new file, and `finalize` has already made that one row per payment. A sum over
+`payments.amount` is the total of `rows_final`. A "vendors only" figure is
+`WHERE payee_kind = 'vendor'`. The key of `payments` is `(row_id, extract_method)`, the same as in `rows_final`. Export stops if any row has no `vendor_id` (run `match` after
+`finalize`). A CSV export replaces a Parquet one, and the reverse, so the two never mix.
 
-No results yet. Numbers here will come from real runs, each with the command that produced it.
+**Query it locally.** `crp query file.sql` runs an SQL file with DuckDB over the export, with the
+five tables as views, and prints a table (`--limit`, default 25). The files in `sql/` use plain
+table names and only SQL that DuckDB and BigQuery share, so each one runs unchanged in both:
+
+- `spend_by_vendor.sql`: top vendors per agency with `payee_kind = 'vendor'`, payroll left out.
+- `spend_by_vendor_per_agency.sql`: spend per vendor and agency in a date range, every payee kind.
+- `top_vendors_across_agencies.sql`: the same name across agencies.
+- `payments_printed_in_several_files.sql`: payments in more than one file, with their URLs.
+- `vendor_review_pairs.sql`: the name pairs waiting for a decision.
+
+**Load into BigQuery (optional).** `crp load` exports Parquet and then replaces the five tables
+in `GCP_PROJECT.BQ_DATASET` with load jobs (`WRITE_TRUNCATE`, explicit schema, `payments`
+clustered by `agency_id`, `vendor_id`). Install the client with `uv sync --extra bigquery` and
+log in once with `gcloud auth application-default login`: no key file is used or needed, and none
+should ever go in this repo (decisions 68 to 72). Set `GCP_PROJECT` (and optionally `BQ_DATASET`,
+`BQ_LOCATION`, `BQ_PARTITIONING`) in `.env`. The dataset is created if it is missing. Afterwards
+the row count of each table is compared with the export and any difference is an error. To run
+an example in BigQuery, dry-run it first to see the bytes scanned:
+
+```
+bq query --use_legacy_sql=false --dataset_id=PROJECT:DATASET --dry_run < sql/spend_by_vendor.sql
+bq query --use_legacy_sql=false --dataset_id=PROJECT:DATASET < sql/spend_by_vendor.sql
+```
+
+The load is written for the BigQuery sandbox, a project with no billing: no DML and no
+streaming, so only load jobs are used, and tables expire after 60 days (run `crp load` again).
+Partitioning is off by default because in the sandbox a partition expires 60 days after its own
+date, so a table partitioned on `payment_date` would lose every older payment as it loads.
+`BQ_PARTITIONING=month` is for projects with billing on. To switch modes, drop the payments
+table first (`bq rm -t project.dataset.payments`); `crp load` refuses to load over a table whose
+layout differs and prints that command. Decision 71 has the details.
+
+## Results on the real data
+
+Cass County and Potter County, Texas, 17 PDFs, run with `crp extract --method text`, `finalize`,
+`match`, `export`:
+
+| Table | Rows |
+| --- | --- |
+| `payments` | 6,646 (total 11,565,710.80, all `verified`, 37 printed in more than one file) |
+| `payment_sources` | 6,683 |
+| `vendors` | 631 (from 633 names) |
+| `vendor_aliases` | 633 |
+| `vendor_review_pairs` | 8 |
+
+The match thresholds and the payee-kind rules are defaults read from these two agencies, not
+findings about others. The BigQuery load has been tested only against a fake client, never
+against a real project.
 
 ## What breaks and what's next
 
-- Nothing has run on real data yet. The match thresholds and the validation rules are defaults, not findings.
-- Rows are read with line rules (a date at the start, an amount at the end). A layout with the amount in the middle or the check number before the date becomes rejects, not rows.
-- A vendor name can wrap onto 2 more lines after its first, so one printed on up to 3 lines is kept whole. A 4th line is rejected as unattached text. Real names that run longer are cut, and a heading right after a row can be glued on.
-- Two real payments with the same agency, check number, date and amount can collide on `row_id`, most likely with empty check numbers (ACH, wires).
-- The printed-total check can pass when two errors cancel out, and files with no passing method are still loaded, marked `unverified`.
-- About 50 gold rows cannot give an accuracy figure worth quoting, and the hard cases in it make the scores lower than the whole dataset would.
-- Vendor blocking misses typos in the first letters of a name, and chained matches can merge names that are clearly different.
-- Matching stays inside one agency, so the same company in two agencies is two vendors. `vendor_id` changes if the most frequent spelling of a vendor changes.
-- The load keeps the copy from the newest file by download time, not by publication date.
-- The load replaces the whole table every time. With billing on, `MERGE` or partition replacement would be the next step. Not built.
+- Rows are read with layout profiles or line rules (a date, an amount); a layout it does not know
+  becomes rejects, not rows. Scanned pages need `--method ocr` or `llm`.
+- Two real payments with the same agency, check number, date, amount and vendor have one
+  `row_id` and appear once (decision 23).
+- The printed-total check can pass when two errors cancel out, and files with no passing method
+  are still exported, marked `unverified`.
+- About 50 gold rows cannot give an accuracy figure worth quoting.
+- Vendor blocking misses typos in the first letters of a name, and chained matches can merge
+  names that are clearly different. Matching stays inside one agency by default.
+- The `payee_kind` rules miss spellings they were not written from (for example an insurer's
+  claims wire is tagged `vendor`).
+- `crp load` replaces whole tables. With billing on, `MERGE` or partition replacement would be
+  the next step; not built.
 
-Every design choice, with the options that were rejected, is in [docs/decisions.md](docs/decisions.md).
+Every design choice, with the options that were rejected, is in
+[docs/decisions.md](docs/decisions.md).
