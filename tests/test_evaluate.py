@@ -122,9 +122,11 @@ def load_error(tmp_path, rows, shas=None):
     return str(e.value)
 
 
-def test_committed_gold_file_has_only_a_header():
-    lines = Path("data/gold/gold_rows.csv").read_text().splitlines()
-    assert lines == [",".join(ev.GOLD_COLUMNS)]
+def test_committed_gold_file_has_the_right_header_and_every_row_parses():
+    # The owner fills this file in, so nothing here depends on how many rows it has.
+    path = Path(__file__).parent.parent / "data" / "gold" / "gold_rows.csv"
+    assert path.read_text(encoding="utf-8").splitlines()[0] == ",".join(ev.GOLD_COLUMNS)
+    ev.load_gold(path)  # stops with the line number if a row is bad
 
 
 def test_pages_plan_is_sound():
