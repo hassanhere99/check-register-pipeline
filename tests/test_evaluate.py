@@ -616,6 +616,9 @@ def test_eval_command_refuses_an_empty_gold_file_and_unverified_rows(tmp_path, m
 # ---- gold draft and check ---------------------------------------------------------------------
 
 POTTER_SHA = "b0" * 32
+needs_pdftotext = pytest.mark.skipif(
+    shutil.which("pdftotext") is None, reason="pdftotext (poppler) not installed"
+)
 
 
 def potter_env(tmp_path, monkeypatch):
@@ -631,6 +634,7 @@ def potter_env(tmp_path, monkeypatch):
     return m
 
 
+@needs_pdftotext
 def test_gold_draft_command_writes_unverified_rows_from_the_real_page(tmp_path, monkeypatch):
     potter_env(tmp_path, monkeypatch).close()
     result = CliRunner().invoke(app, ["gold", "draft", "--file", "b0b0b0", "--page", "1"])
@@ -700,6 +704,7 @@ def verified_potter_gold(tmp_path, monkeypatch):
     return m, gold
 
 
+@needs_pdftotext
 def test_gold_check_compares_each_check_with_its_printed_total(tmp_path, monkeypatch):
     m, gold = verified_potter_gold(tmp_path, monkeypatch)
     lines, bad = goldmod.check_gold(m.con, gold, tmp_path / "data" / "raw")
@@ -715,6 +720,7 @@ def test_gold_check_compares_each_check_with_its_printed_total(tmp_path, monkeyp
     m.close()
 
 
+@needs_pdftotext
 def test_gold_check_command_reports_pages_and_exit_code(tmp_path, monkeypatch):
     potter_env(tmp_path, monkeypatch).close()
     gold = tmp_path / "gold.csv"
@@ -730,6 +736,47 @@ def test_gold_check_command_reports_pages_and_exit_code(tmp_path, monkeypatch):
     unverified = ["potter_tx", "b0b0b0", 1, "2020-09-10", "192283", "X", "32.00", "UNVERIFIED"]
     write_gold(gold, [unverified])
     assert CliRunner().invoke(app, ["gold", "check", "--gold", str(gold)]).exit_code != 0
+
+
+def no_pdftotext(monkeypatch):
+    real = shutil.which
+    monkeypatch.setattr(
+        goldmod.shutil, "which", lambda name, *a, **k: None if name == "pdftotext" else real(name)
+    )
+
+
+def test_gold_check_without_pdftotext_warns_and_exits_2(tmp_path, monkeypatch):
+    potter_env(tmp_path, monkeypatch).close()
+    gold = tmp_path / "gold.csv"
+    write_gold(gold, [
+        ["potter_tx", "b0b0b0", 1, "2020-09-10", "192283", "RANDALL COUNTY CLERK", "32.00", ""],
+    ])  # fmt: skip
+    no_pdftotext(monkeypatch)
+    result = CliRunner().invoke(app, ["gold", "check", "--gold", str(gold)])
+    assert result.exit_code == 2
+    assert "p1: 1 rows, sum 32.00" in result.output
+    assert "SKIPPED" in result.output and "poppler" in result.output
+
+
+def test_gold_check_no_totals_passes_without_pdftotext(tmp_path, monkeypatch):
+    potter_env(tmp_path, monkeypatch).close()
+    gold = tmp_path / "gold.csv"
+    write_gold(gold, [
+        ["potter_tx", "b0b0b0", 1, "2020-09-10", "192283", "RANDALL COUNTY CLERK", "32.00", ""],
+    ])  # fmt: skip
+    no_pdftotext(monkeypatch)
+    result = CliRunner().invoke(app, ["gold", "check", "--gold", str(gold), "--no-totals"])
+    assert result.exit_code == 0, result.output
+    assert "SKIPPED" not in result.output and "check totals:" not in result.output
+
+
+def test_gold_draft_without_pdftotext_gives_the_install_hint(tmp_path, monkeypatch):
+    potter_env(tmp_path, monkeypatch).close()
+    no_pdftotext(monkeypatch)
+    result = CliRunner().invoke(app, ["gold", "draft", "--file", "b0b0b0", "--page", "1"])
+    assert result.exit_code != 0
+    assert "brew install poppler" in str(result.output) + str(result.exception)
+    assert "poppler-utils" in str(result.output) + str(result.exception)
 
 
 # ---- circularity ------------------------------------------------------------------------------

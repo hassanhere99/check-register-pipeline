@@ -62,10 +62,21 @@ def resolve_file(con: duckdb.DuckDBPyConnection, prefix: str, raw_dir: Path) -> 
     return PdfFile(sha, agency, path, status)
 
 
+PDFTOTEXT_HINT = (
+    "pdftotext is not installed. Install poppler (macOS: `brew install poppler`; "
+    "Debian/Ubuntu: `apt install poppler-utils`) or run through Docker "
+    "(`docker compose run --rm crp ...`)."
+)
+
+
+def pdftotext_available() -> bool:
+    return shutil.which("pdftotext") is not None
+
+
 def pdftotext_page(path: Path, page: int) -> str:
     """Raw layout text of one page (1-based), straight from poppler."""
-    if shutil.which("pdftotext") is None:
-        raise GoldError("pdftotext is not installed (poppler-utils).")
+    if not pdftotext_available():
+        raise GoldError(PDFTOTEXT_HINT)
     out = subprocess.run(
         ["pdftotext", "-layout", "-f", str(page), "-l", str(page), str(path), "-"],
         capture_output=True, text=True, check=False,
@@ -165,10 +176,11 @@ def write_draft(path: Path, rows: list[dict]) -> None:
 
 
 def check_gold(
-    con: duckdb.DuckDBPyConnection, gold: list[Row], raw_dir: Path
+    con: duckdb.DuckDBPyConnection, gold: list[Row], raw_dir: Path, compare_totals: bool = True
 ) -> tuple[list[str], int]:
     """Per gold page: rows, sum, voids and, where the page prints a total under each check,
-    whether the gold rows of that check add up to it. Returns (lines, number of problems)."""
+    whether the gold rows of that check add up to it. Returns (lines, number of problems).
+    With compare_totals=False, or without pdftotext, the printed totals are not compared."""
     lines: list[str] = []
     bad = 0
     pages = sorted({(g.sha, g.page) for g in gold})
@@ -183,7 +195,7 @@ def check_gold(
         try:
             pdf = resolve_file(con, sha, raw_dir)
             printed = {}
-            if pdf.path.exists():
+            if compare_totals and pdf.path.exists():
                 printed = printed_check_totals(pdftotext_page(pdf.path, page))
         except GoldError:
             printed = {}

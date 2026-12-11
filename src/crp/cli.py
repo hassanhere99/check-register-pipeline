@@ -263,8 +263,14 @@ def gold_draft(
 @gold_app.command("check")
 def gold_check(
     gold: Annotated[Path, typer.Option("--gold", help="Gold set CSV")] = DEFAULT_GOLD,
+    no_totals: Annotated[
+        bool, typer.Option("--no-totals", help="Skip the printed-total comparison (no pdftotext)")
+    ] = False,
 ) -> None:
-    """Validate the gold CSV; per page: rows, sum and agreement with printed check totals."""
+    """Validate the gold CSV; per page: rows, sum and agreement with printed check totals.
+
+    Without pdftotext the printed totals cannot be compared: that is a warning and exit code 2,
+    unless --no-totals says the comparison is not wanted."""
     if not gold.exists():
         typer.echo(f"No gold file at {gold}.", err=True)
         raise typer.Exit(2)
@@ -274,7 +280,9 @@ def gold_check(
         Staging(manifest.con)  # makes sure the tables exist
         rows = ev.load_gold(gold, _known_shas(manifest))
         infos = ev.file_infos(manifest.con)
-        lines, bad = goldmod.check_gold(manifest.con, rows, settings.raw_dir)
+        lines, bad = goldmod.check_gold(
+            manifest.con, rows, settings.raw_dir, compare_totals=not no_totals
+        )
     finally:
         manifest.close()
     for w in ev.gold_warnings(rows, infos):
@@ -286,6 +294,13 @@ def gold_check(
     if bad:
         typer.echo(f"{bad} check totals do not agree: compare those rows with the PDF.", err=True)
         raise typer.Exit(1)
+    if not no_totals and not goldmod.pdftotext_available():
+        typer.echo(
+            f"warning: printed-total comparison SKIPPED. {goldmod.PDFTOTEXT_HINT} "
+            "Or pass --no-totals to check without it.",
+            err=True,
+        )
+        raise typer.Exit(2)
 
 
 @app.command()
