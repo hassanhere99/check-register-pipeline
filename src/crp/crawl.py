@@ -42,6 +42,9 @@ class Source(BaseModel):
     verified: str
     # Extra hosts (semicolon-separated, host[:port]) whose file links may be followed.
     file_hosts: str = ""
+    # Optional: force an extraction layout for this agency (see crp.extract.layouts). Empty
+    # means detect it from each file's header.
+    layout: str = ""
 
     def allowed_hosts(self) -> set[str]:
         hosts = {urlparse(self.url).netloc.lower()}
