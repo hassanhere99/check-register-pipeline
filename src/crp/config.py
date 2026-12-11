@@ -36,10 +36,10 @@ class Settings:
         return f"check-register-pipeline (learning project; {self.contact_email})"
 
 
-def get_settings() -> Settings:
+def get_settings(require_email: bool = True) -> Settings:
     load_env()
     email = os.environ.get("CONTACT_EMAIL", "")
-    if not email or email == "you@example.com":
+    if require_email and (not email or email == "you@example.com"):
         # A crawler with no way to contact its owner is rude, so refuse to start.
         raise SystemExit("Set CONTACT_EMAIL in .env (it goes into the User-Agent).")
     return Settings(contact_email=email)

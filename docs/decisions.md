@@ -174,3 +174,160 @@ Options considered:
 - Count it as unchanged and update the stored validators and a `last_seen_at` column.
 
 Chosen: the second. A 200 whose bytes are already stored for that URL counts as `unchanged`. The stored ETag / Last-Modified are not updated, so a server that changes its ETag without changing the bytes gets a full download each run. Known limitation: if a URL goes back to an older version, we do not record that it is the current one, because the newest row by `fetched_at` stays the newest. A `last_seen_at` column is the candidate fix.
+
+## PR 2: text PDF extraction
+
+### 20. Layout profiles from word positions, with the line parser as a fallback
+
+Options considered:
+- pdfplumber `extract_tables()`: clean cells when the PDF draws ruling lines, but the real registers are plain text with no ruling lines, so it finds nothing or merges columns.
+- Line rules for every file (the first version of this PR: a payment line starts with a date, ends with an amount): easy to debug, but on the 17 real PDFs it read 0 rows and rejected 14,879 lines, because real layouts do not start with a date (Cass County starts with the vendor, Potter with the check number).
+- Words with positions (`extract_words()`), a small `Layout` profile per known register family (header signature, how each column starts, which lines are totals), and the old line parser kept as a `generic` fallback.
+
+Chosen: the third. Each page is read as words grouped into lines. A profile locates its columns from the header row of that page (decision 29), so a page whose columns sit a few points to the side still works. Where the header does not line up with the data (the Cass date, check and amount columns drift by up to 20 points between pages), those three fields are read from the end of the line by shape instead: date, then check number, then amount. A line that does not fit its profile becomes a reject with a reason, not a guessed row. The generic fallback is used only when no header matches. It keeps the old rule (a line starts with a date, the amount is the money token) with one change: a line with more than one money token is rejected as "ambiguous amount", because without columns we cannot tell `1,200.00 Rate 4.50` from an amount followed by a rate. The cost is one profile per register family, written when a new family shows up.
+
+### 21. How wrapped vendor names are joined (generic layout only)
+
+Options considered:
+- Use the y-gap between lines: tells wraps from new rows without text rules, but needs a gap threshold per layout.
+- Treat every line without a date as a wrap: no extra rules, but titles, footers and stray text would be glued onto vendors (`ACME CO POTTER COUNTY CHECK REGISTER September 2020`).
+- A line with no date and no money, directly after a row on the same page, is a wrap, up to 2 lines per row, unless it looks like a title, header, footer or contains a date.
+
+Chosen: the third, in the generic layout only. The profile layouts have no wraps: Cass County cuts vendor names at 23 characters (flagged `vendor_truncated`, decision 29) and Potter prints one line per record. Text is appended to the previous row's vendor with one space, and the row records how many lines were joined (`wrap_lines`, 0 to 2) so wrapped rows can be audited. A third and later line after the same row goes to `rows_rejected` as "unattached text after row", because a block like "FUND 101 / GENERAL FUND / OPERATING ACCOUNT" is more likely a heading than a vendor that wraps three times. A title line (`... CHECK REGISTER`, `... REPORT 2020`, a month and year) or a line holding a date ends the chain and is ignored. Header words, "Page x of y", "Run date" and total lines end it too. A rejected row also ends the chain, a line with an amount but no date is a reject, and a wrap that crosses a page break is not joined. The cap of 2 is a guess to revisit on a real generic file. Known gap: a heading that is not a title and does not match the patterns can still be glued on, so check `wrap_lines = 2` rows first when auditing.
+
+### 22. Amounts are Decimal, never float
+
+Options considered:
+- float: shortest to write, but 0.1 + 0.2 != 0.3, and sums of thousands of payments drift. PR 3 compares our row sum to the printed total to the cent.
+- Integer cents: exact and fast, but every display and every SQL query has to convert, and mistakes are silent.
+- Decimal in Python, DECIMAL(18,2) in DuckDB: exact, reads as money, and the schema rejects floats outright.
+
+Chosen: Decimal. The model refuses a float amount or one outside DECIMAL(18,2), and amounts are parsed from the printed text, never through a float. A credit written `(x)`, `x-`, `-x` or `$(x)` is negative. Money forms are in decision 34 and voided checks in decision 35.
+
+### 23. row_id: hash of agency, check number, date, amount and vendor
+
+Options considered:
+- Row number or UUID: unique, but a new version of the same register gives every row a new id, so overlapping files would double count.
+- Hash of the whole line: stable, but a changed column width or spelling in a re-issued file changes the id.
+- sha256 of agency_id, check_number, payment_date (ISO), amount (fixed 2 decimals) and the normalised vendor name, joined with "|". Normalised means upper case, letters and digits only, single spaces, so `Acme Co.` and `ACME CO` give the same id. Page, description and the exact line are left out.
+
+Chosen: the third. The first version left the vendor out and two different vendors paid the same amount on the same date with no check number (two ACH payments, or two wires) collapsed into one row when they came from different files. Year-to-date registers (Dallas County) repeat old rows in each new file, and this key gives those rows the same id, so they are staged once.
+
+Known weakness: two genuine payments with the same agency, check number, date, amount and vendor collide. Cass County does this on purpose (the same vendor, check, date and amount on several fund-split lines, for example five `A-JIMS CO ... 33.27` lines). When the same key shows up again inside one file, the second row gets the key plus its occurrence number ("|2"), so all are kept. The first occurrence has the plain key, so a later YTD file that repeats the same rows in the same order gives the same ids. What it does not cover: the same pair split across two files (the second file looks like a repeat of the first), a register that prints the same row twice by mistake (it is kept as a second payment), and reordered or corrected files where occurrence numbers shift. A vendor spelled differently in two files (a truncated name in one) gives two ids; PR 5 can merge them after vendor standardisation. In the real Cass files 37 payments appear in two monthly files and are staged once.
+
+### 24. Staging tables: `rows_extracted`, `rows_rejected`, `file_extracts`, `row_sources`
+
+Options considered:
+- One table per method: no key conflicts, but every consumer has to union them.
+- One table with the row_id as key and INSERT OR REPLACE (the first version): a payment two overlapping files both contain is stored once, but `source_sha256` points at the file extracted last, and re-running one file with `--force` deleted the rows of that file, including rows another file also contained. That loses data for good.
+- One table keyed by (row_id, extract_method), plus a link table `row_sources(row_id, extract_method, source_sha256)` that lists every file containing a row.
+
+Chosen: the third, in the same DuckDB file as the manifest. Re-running a file deletes only that file's links, then deletes a row only when no link remains, then inserts, in one transaction together with the file's status (decision 25), so a crash leaves the old rows and status in place. A payment already staged by another file is kept as it is and only gets a new link. `rows_extracted.source_sha256` is therefore "a file that contains this row" (the first one that staged it, or the lowest sha256 of the remaining files after a replace) and so are its `page` and `description`; use `row_sources` for the full list. `rows_rejected` has no key (a line can be rejected twice for two reasons in future methods) and keeps the raw line and the reason. `rows_extracted` also has `wrap_lines` (decision 21) and optional `account_number`, `account_name`, `fund`, `department`, `invoice_number` and `flags` (comma-separated: `vendor_truncated`, `misplaced_comma`, `fiduciary_star`). `file_extracts` holds pages, scanned pages, the printed total, the `layout` used, a hash of the normalised text and, for duplicates, `duplicate_of`. The columns were added by additive migrations, and a database from the first version of this PR gets `row_sources` backfilled from `rows_extracted`. The manifest's `files.extract_status` and `files.extract_reason` hold the outcome per file (decision 32).
+
+### 25. Never guess: unparseable lines are rejects, scanned pages are skipped, no silent success
+
+Options considered:
+- Drop lines that do not parse: clean output, but the loss is invisible.
+- Best-effort fix (swap day and month, infer an amount, take the last money token): more rows, but wrong rows look the same as right ones. The first version did this with the amount and read `ACME SUPPLY 1,200.00 Rate 4.50` as amount 4.50.
+- Record the raw line with a reason and move on, and judge the whole file afterwards (decision 32) instead of marking every file done.
+
+Chosen: the third. A date that is not a real calendar date, a dated line with no amount, an amount with no date, a line with several amounts and nothing to tell them apart, and an amount outside DECIMAL(18,2) each give a reject. A page with fewer than 20 characters is counted as scanned and skipped, left for OCR in PR 3. Subtotal lines are skipped on purpose and the printed total is kept per file, strongest kind first (decision 33). The first version marked all 17 real files `done` with 0 rows and 14,879 rejects; a file is now `done` only when the quality gate says so.
+
+### 26. Date forms accepted
+
+Options considered:
+- Only numeric dates (MM/DD/YYYY, YYYY-MM-DD): simplest, but some registers print "Jan 5, 2024".
+- Any date a library can guess (dateutil): covers everything, and guesses day/month order silently.
+- A fixed list of forms, each a regex plus a strptime format: 01/05/2024, 1/5/24, 2024-01-05, 01-05-2024, 5-Jan-2024, Jan 5, 2024, January 5, 2024.
+
+Chosen: the fixed list, used at the start of a line by the generic layout and in the date column by profiles. Numeric dates are read month first (US registers). A month-name date spans several tokens, so the rest of the line is cut after the matched text, not after one token. A line that matches a form but is not a real date ("Feb 30, 2024") is a reject with the reason. Month-first order for 01-05-2024 is an assumption: a register that prints day first would parse wrongly when the day is 12 or less, and nothing flags it.
+
+### 27. Check and payment ids (generic layout)
+
+Options considered:
+- Digits only, 4 or more: misses ACH and wire ids and short check numbers.
+- Any first token after the date: takes the vendor's first word as an id when there is no id column.
+- 3+ digits, or 1-4 letters then an optional dash and 3+ digits (10234, ACH12345, EFT-0042, WT1001), only if at least one more token sits between it and the amount. The id is stored as a string exactly as printed.
+
+Chosen: the third, in the generic layout. Profiles read the check number from its own column (Cass County: 3 or more digits, optional `V` for a voided check, decision 35). "3M COMPANY" is not an id (it does not fit the pattern), and a line with only one token between date and amount treats it as the vendor. If that vendor is only digits ("01/05/2024 10234 $5.00"), the row goes to `rows_rejected` with the reason "vendor looks like an id, no vendor name" instead of being staged, since a number is not a payee. Remaining ambiguity: a vendor whose first word is 3+ digits or letters-plus-digits, on a register with no id column ("123 MAIN ST PROPERTIES", "A100 SERVICES"), is read as check number plus vendor. The row is still staged, but `check_number` is wrong and so is its `row_id` input. It shows up as a check number that is unique per row where the rest of the file has blanks.
+
+### 28. CONTACT_EMAIL is required by crawl only (amends decision 11)
+
+Options considered:
+- Keep one `get_settings()` that always demands it: extract and later stages would fail for a reason that has nothing to do with them.
+- Move the check into the crawl command: a second place that reads settings.
+- A `require_email` argument on `get_settings()`, true by default, which extract sets to false.
+
+Chosen: the argument. Decision 11 (refuse to run without CONTACT_EMAIL) still holds for crawl, which behaves as before; the email is only needed where it goes into a User-Agent, so extract and later stages work without a `.env`.
+
+### 29. Layout profiles, detected per file from the header row
+
+Options considered:
+- Choose the layout by agency or file name: simple, but the Cass file named `05.2026 Raw Check Register.pdf` is really a Claims List, and an agency can change its software.
+- Try every layout and keep the one with the most rows: needs no signatures, but a wrong layout that reads many wrong rows wins.
+- A signature per layout: the set of header words that must all be on one line. The first page (of the first 5) with a matching header decides the layout of the whole file; an optional `layout` column in sources.csv forces one; no match means `generic`.
+
+Chosen: the third. Profiles: `cass_claims_list` (header `VENDOR NAME PP ACCOUNT # ACCOUNT NAME ITEM/REASON DATE CHECK AMOUNT`: vendor, account number and name, description, date, check, amount; vendor cut at 23 characters by the source and flagged `vendor_truncated` when it is 23 long), `cass_raw_register` (header with `PO NO`, decision 30) and `potter_check_register` (`Wire/Check # | Date | Vendor | Amount | Description | Fund | Department | Invoice #`; a trailing `*` on the amount is the flag `fiduciary_star`; the `Total - Wire / Check #` lines and the fund summary page are skipped). Column positions come from the header row of each page, with offsets measured on the real files. Cass pages that start with continuation lines and no header row (a fund spilling over) reuse the previous page's columns. A Cass description that fills its column runs into the date (`TECHNOLOG04/14/2026`) and is split again. Unicode hyphens (U+2010, U+2011) are turned into `-` everywhere. A fund-split line (same vendor, check and date, another account) is its own row, as the register prints it. Limit: the offsets were measured on 17 files of two agencies; a new software version may need new ones, and the sum check (decision 32) will say so.
+
+### 30. Cass County: the Claims List is the payment record, the Raw register is skipped (owner decision)
+
+Options considered:
+- Extract both: the Raw register has PO numbers and batch codes, but it prints the check id on a separate line after a group total (`CHK#`), so one payment is spread over several lines and the check id has to be joined back on.
+- Extract only the Raw register: it is the harder layout to read, and the owner treats the Claims List as the record of payments.
+- Extract the Claims List only. The Raw register is recognised by its header and the file gets status `skipped` with the reason "cass raw register: payments come from the Claims List (decision 30)". No row of it is parsed.
+
+Chosen: the third, on the owner's decision. The Claims List has one line per payment line with the check number, date and amount on it, and a printed grand total that the rows add up to the cent. Cost: PO numbers and batch codes are not captured. The Raw register can get its own profile later if they are needed.
+
+### 31. Identical files are detected by a hash of their text
+
+Options considered:
+- Compare file hashes: already done by the crawler, and useless here. The two `05.2026` Cass files differ in bytes but print the same text.
+- Compare row sets after extraction: finds duplicates, but only after both files were staged.
+- A sha256 of the normalised extracted text per file (words in reading order, lower case, spaces collapsed, hyphen look-alikes unified). When another extracted file (status done, suspect or partial) has the same hash, this file gets status `duplicate`, `duplicate_of` is the other file's sha256, and no rows are staged.
+
+Chosen: the third. The first file processed stays the original, and a `duplicate` is never the original of anything, so `--force` on both files gives the same result. In the real data the claims-list file `05.2026 Check Claims List by Fund.pdf` came out as the duplicate of `05.2026 Raw Check Register.pdf`, because that one was fetched first; which one is called the duplicate does not matter. Two files that print the same payments with different text (a re-run with a new time stamp) are not caught here, they are caught by the row_id (decision 23).
+
+### 32. File quality gate and statuses
+
+Options considered:
+- `done` whenever the PDF opened (the first version): 17 files with 0 rows were `done`.
+- Fail the file on any reject: too strict, real registers have stray lines.
+- `done` only if there are rows, at most 10% of lines were rejected, and the rows add up to the printed total within 0.01 when the register prints one. Otherwise `suspect` with the reason stored, and rows are still staged.
+
+Chosen: the third. Statuses (in `files.extract_status`, reason in `files.extract_reason`): `done`; `suspect` ("total mismatch: rows 1,234.00 vs printed 1,300.00", "reject ratio 20.0% (2 of 10 lines)", "void total mismatch ..."); `failed` (no rows, or an error such as a corrupt PDF or a database error, with the message); `partial` (pages with no text layer, for OCR in PR 3, takes precedence over suspect and the reason lists both); `skipped` (decision 30); `duplicate` (decision 31). The reject ratio does not count voided checks (decision 35). A file with no printed total can only be checked by the ratio. A wrong printed total gives a false `suspect`, which costs a look and no data. Each file is processed in its own try/except and its rows, links and status commit in one transaction, so one failure (including a database error such as an overflowing amount) marks that file `failed` and the run goes on. `--retry-failed` redoes only `failed` and `suspect` files (decision 36).
+
+### 33. Which printed total counts
+
+Options considered:
+- The last line that looks like a total (the first version): a later plain `Total 5.00` replaced a real Grand Total.
+- The largest amount: wrong for registers that print a subtotal bigger than a late correction.
+- Ranked lines. 3: `Grand Total`, `GRAND TOTAL AMOUNT`. 2: `TOTAL CHECK AMOUNT` (generic only), `TOTAL FOR CHECKS ...`. 1: a plain `Total x`. 0: subtotals, skipped. A line replaces the stored total only if its rank is equal or higher.
+
+Chosen: the third. Cass per-fund `TOTAL CHECKS WRITTEN / TOTAL VOID CHECKS / TOTAL CHECK AMOUNT` blocks are subtotals; only the final `GRAND TOTAL AMOUNT` counts. Potter prints `TOTAL FOR CHECKS ... $2,695,664.72` on the summary page and `Grand Total $2,695,664.72` on the last page, and the `Total Payroll TransferS` line before it is a subtotal. Plain totals still count as rank 1 for the generic layout, so a generic file whose only total is a subtotal can be `suspect` wrongly.
+
+### 34. Money forms, including misplaced commas
+
+Options considered:
+- Regular grouping only (`1,036,491.92`): the first version. It rejected `GRAND TOTAL AMOUNT 1036,491.92` and `1339,861.02`, which the Cass report really prints for totals of a million or more, and gave `$(1,200.00)` the wrong reason.
+- Strip every comma and parse: accepts the misplaced form, but also `1,23.45`, which is not money.
+- Digits, then optional groups of a comma and exactly 3 digits (so `1036,491.92` fits, `1,23.45` does not), with `$`, parentheses and a leading or trailing `-` around it. An irregular comma gives the warning `misplaced_comma` (kept in `flags` for rows).
+
+Chosen: the third. A value of 10^16 or more cannot be stored in DECIMAL(18,2); it is rejected in the parser with "amount out of range for DECIMAL(18,2)" and the model refuses it too, so a single bad line cannot raise a database error and abort a run. A comma at a wrong place still means we trust the digits as printed: `1036,491.92` is read as 1,036,491.92, and the printed total matching the row sum confirms it on the real files.
+
+### 35. Void handling
+
+Options considered:
+- Stage voided checks as negative rows: the sum of rows then is written minus 2 x voided, and the register's own net total no longer matches.
+- Stage them as ordinary positive rows: they are not payments, and the net total would not match either.
+- Leave them out of `rows_extracted`, keep each in `rows_rejected` with the reason "voided check (V suffix)", and check their sum against the printed voided total.
+
+Chosen: the third. In the Cass Claims List a voided check keeps its line, with a `V` after the check number (`164369V`). `TOTAL CHECKS WRITTEN` counts it and `TOTAL CHECKS VOIDED` takes it out again, and `GRAND TOTAL AMOUNT` is written minus voided, which equals the sum of the non-void lines to the cent on all 8 real files (this was the shortfall of 1.2 to 6% in the July and August files: the first version did not know the `V`). The gate (decision 32) checks both sums: rows against the grand total, and void lines against `TOTAL CHECKS VOIDED`. Void lines are not counted in the reject ratio. Credits and returns (`11.69-`, `RET'D A PLANNER`) are real negative payments and stay rows. A register that prints a void as a negative line (generic layout) keeps it as a negative row, as in the first version.
+
+### 36. `--force` and `--retry-failed`
+
+Options considered:
+- Only `--force`: after fixing one failed PDF or a parser, the only way to redo it is to redo every file.
+- `--retry-failed` as a per-URL flag: precise, but needs the URL typed in.
+- `--force` redoes every file, `--retry-failed` redoes only files whose status is `failed` or `suspect`, and giving both is an error.
+
+Chosen: the third. `done`, `partial`, `skipped` and `duplicate` files are left alone by `--retry-failed`. A file redone with either flag swaps its own rows and links only (decision 24), so redoing one file never removes a payment that another file also contains. `--agency` combines with both.

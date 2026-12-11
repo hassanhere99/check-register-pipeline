@@ -1,5 +1,6 @@
 """The manifest: one DuckDB table, one row per (url, content hash)."""
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,12 +28,22 @@ CREATE TABLE IF NOT EXISTS files (
 """
 
 
+@dataclass
+class FileRow:
+    url: str
+    agency_id: str
+    sha256: str
+    raw_path: str
+
+
 class Manifest:
     def __init__(self, db_path: Path | str):
         if str(db_path) != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self.con = duckdb.connect(str(db_path))
         self.con.execute(SCHEMA)
+        # Added in PR 2: why extract_status is what it is (suspect, skipped, failed, duplicate).
+        self.con.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS extract_reason VARCHAR")
 
     def has(self, url: str, sha256: str) -> bool:
         row = self.con.execute(
@@ -74,6 +85,37 @@ class Manifest:
              etag, last_modified, str(raw_path)],
         )  # fmt: skip
         return True
+
+    def files_to_extract(
+        self, agency_id: str | None, force: bool, retry_failed: bool = False
+    ) -> list[FileRow]:
+        """PDFs not yet extracted, oldest first.
+
+        force: all PDFs. retry_failed: only those whose status is failed or suspect.
+        """
+        sql = (
+            "SELECT url, agency_id, sha256, raw_path FROM files WHERE content_type_detected = 'pdf'"
+        )
+        params: list[str] = []
+        if force:
+            pass
+        elif retry_failed:
+            sql += " AND extract_status IN ('failed', 'suspect')"
+        else:
+            sql += " AND extract_status IS NULL"
+        if agency_id:
+            sql += " AND agency_id = ?"
+            params.append(agency_id)
+        rows = self.con.execute(sql + " ORDER BY fetched_at", params).fetchall()
+        return [FileRow(*r) for r in rows]
+
+    def set_extract_status(
+        self, url: str, sha256: str, status: str, reason: str | None = None
+    ) -> None:
+        self.con.execute(
+            "UPDATE files SET extract_status = ?, extract_reason = ? WHERE url = ? AND sha256 = ?",
+            [status, reason, url, sha256],
+        )
 
     def close(self) -> None:
         self.con.close()
