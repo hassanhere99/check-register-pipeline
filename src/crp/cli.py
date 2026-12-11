@@ -6,6 +6,7 @@ from typing import Annotated
 import typer
 
 from crp import evaluate as ev
+from crp import gold as goldmod
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
 from crp.extract.layouts import GENERIC, LAYOUTS
@@ -215,3 +216,63 @@ def eval_(
 
 def _known_shas(manifest: Manifest) -> set[str]:
     return {r[0] for r in manifest.con.execute("SELECT DISTINCT sha256 FROM files").fetchall()}
+
+
+gold_app = typer.Typer(help="Build and check the gold set", no_args_is_help=True)
+app.add_typer(gold_app, name="gold")
+
+
+@gold_app.command("draft")
+def gold_draft(
+    file: Annotated[str, typer.Option("--file", help="File sha256 or a unique prefix")],
+    page: Annotated[list[int], typer.Option("--page", help="PDF page, 1-based. Repeat.")],
+    out_dir: Annotated[Path, typer.Option("--out-dir")] = Path("data/gold"),
+) -> None:
+    """Write a pre-filled gold CSV per page from raw pdftotext. Every row is UNVERIFIED."""
+    settings = get_settings(require_email=False)
+    manifest = Manifest(settings.db_path)
+    try:
+        pdf = goldmod.resolve_file(manifest.con, file, settings.raw_dir)
+    finally:
+        manifest.close()
+    for n in page:
+        rows, totals = goldmod.draft_page(pdf, n)
+        path = out_dir / f"draft_{pdf.sha[:8]}_p{n}.csv"
+        goldmod.write_draft(path, rows)
+        unparsed = sum("unparsed:" in r["notes"] for r in rows)
+        typer.echo(
+            f"{path}: {len(rows)} lines drafted ({unparsed} unparsed), "
+            f"{totals} printed per-check totals on the page"
+        )
+    typer.echo(
+        "Every row is marked UNVERIFIED. Open the PDF page, check each field of each row (and "
+        "add any payment line the draft missed), fix it, remove UNVERIFIED from notes, then "
+        "append the rows to data/gold/gold_rows.csv and run `crp gold check`."
+    )
+
+
+@gold_app.command("check")
+def gold_check(
+    gold: Annotated[Path, typer.Option("--gold", help="Gold set CSV")] = DEFAULT_GOLD,
+) -> None:
+    """Validate the gold CSV; per page: rows, sum and agreement with printed check totals."""
+    if not gold.exists():
+        typer.echo(f"No gold file at {gold}.", err=True)
+        raise typer.Exit(2)
+    settings = get_settings(require_email=False)
+    manifest = Manifest(settings.db_path)
+    try:
+        rows = ev.load_gold(gold, _known_shas(manifest))
+        infos = ev.file_infos(manifest.con)
+        lines, bad = goldmod.check_gold(manifest.con, rows, settings.raw_dir)
+    finally:
+        manifest.close()
+    for w in ev.gold_warnings(rows, infos):
+        typer.echo(f"warning: {w}")
+    for line in lines:
+        typer.echo(line)
+    n_pages = len({(r.sha, r.page) for r in rows})
+    typer.echo(f"{len(rows)} rows on {n_pages} pages")
+    if bad:
+        typer.echo(f"{bad} check totals do not agree: compare those rows with the PDF.", err=True)
+        raise typer.Exit(1)
