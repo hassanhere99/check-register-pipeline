@@ -1,6 +1,6 @@
 # Decisions
 
-Each entry is a choice made in a PR. Each entry is a choice made in a PR and confirmed by the owner.
+Each entry is a choice made in a PR and confirmed by the owner.
 
 ## PR 1: scaffold, manifest, crawler
 
