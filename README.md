@@ -130,3 +130,29 @@ To build the gold set (details in `data/gold/README.md`, plan in `data/gold/page
 4. `crp gold check` lists bad lines and, where the page prints a total under each check
    (Potter), whether your rows add up to it.
 5. Run `crp eval`, then read the mismatch CSV against the PDF before changing any code.
+
+## Stage 5: finalize and match
+
+```
+uv run crp finalize                  # one method per file -> rows_final, with payee_kind
+uv run crp match                     # vendors, aliases and review pairs, inside each agency
+uv run crp match --scope global      # also merge the same name across agencies
+uv run crp agencies check            # agencies.csv against sources.csv and rows_final
+```
+
+`finalize` picks one method per file from the quality gate's statuses (the first of text, ocr,
+llm that is `done`, else the best of `suspect`, `partial`; `skipped`, `duplicate` and `failed`
+files add nothing) and writes one row per distinct payment to `rows_final` (decision 55). A row
+is `verified` when its file is `done` and the register printed a total, otherwise `unverified`.
+Which files hold a row stays in `row_sources`. It prints counts and totals by agency, status and
+`payee_kind`. `payee_kind` (vendor, payroll, tax_benefit, government) comes from the editable
+`payee_kinds.csv` (decision 63): payroll lines are tagged, never removed, so totals do not change.
+
+`match` fills `vendors`, `vendor_aliases`, `vendor_review_pairs` and `rows_final.vendor_id`.
+Vendor ids are kept in `vendor_ids` across runs, so they do not change when counts change
+(decision 61). Similarity thresholds are `MERGE_AT` and `REVIEW_AT` in `.env`. Cut vendor names
+(`vendor_truncated`) that are a prefix of another name are listed for review, never merged
+(decision 64). Run `finalize` before `match`, and again after any extraction change.
+
+Before trusting the thresholds, read 20 rows of `vendor_review_pairs` and 20 vendors with more
+than one alias in `vendor_aliases`, and move `MERGE_AT` and `REVIEW_AT` only after that.

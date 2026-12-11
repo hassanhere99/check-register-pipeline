@@ -37,6 +37,11 @@ class Settings:
     contact_email: str
     data_dir: Path = Path("data")
     sources_csv: Path = Path("sources.csv")
+    agencies_csv: Path = Path("agencies.csv")
+    payee_kinds_csv: Path = Path("payee_kinds.csv")
+    # Vendor name similarity, 0-100. Merge at or above merge_at, human review from review_at.
+    merge_at: float = 92
+    review_at: float = 80
     llm_provider: str = "ollama"  # anthropic | ollama | openai
     llm_model: str = ""  # required only when running --method llm
     llm_base_url: str = ""  # "" means the provider's default
@@ -108,6 +113,16 @@ def _flag(name: str, default: bool) -> bool:
     raise SystemExit(f"{name} must be true or false, got {value!r}")
 
 
+def _score(name: str, default: float) -> float:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number, got {value!r}") from None
+
+
 def get_settings(require_email: bool = True) -> Settings:
     load_env()
     email = os.environ.get("CONTACT_EMAIL", "")
@@ -124,6 +139,9 @@ def get_settings(require_email: bool = True) -> Settings:
         key = os.environ.get("OPENAI_API_KEY", "").strip()
     return Settings(
         contact_email=email,
+        payee_kinds_csv=Path(os.environ.get("PAYEE_KINDS_CSV", "").strip() or "payee_kinds.csv"),
+        merge_at=_score("MERGE_AT", 92),
+        review_at=_score("REVIEW_AT", 80),
         llm_provider=provider,
         llm_model=os.environ.get("LLM_MODEL", "").strip(),
         llm_base_url=os.environ.get("LLM_BASE_URL", "").strip() or DEFAULT_BASE_URL[provider],

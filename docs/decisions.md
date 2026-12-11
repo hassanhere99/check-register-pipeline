@@ -497,3 +497,98 @@ Options considered:
 - A position rule on the words of a line: a run of at least 4 one-letter words, the same font size, each gap at most 0.3 em and all gaps equal within 0.1 em, becomes one word.
 
 Chosen: the third, in `page_lines`. In the real file the gaps inside `T C S D U` are 1.8 points at 8 point type, the width of an ordinary space in that font, and every space in the PDF is a no-break space, so no gap rule can tell the run from words by width alone: the run length and evenness are what separate it. Three or fewer letters (`J K SMITH`, `A B C SUPPLY`) are never joined, and neither are digits or runs with a wide or uneven gap. A real register with four or more evenly spaced single-letter words would be joined wrongly; no such line is in the real data. Only the vendor, and so the `row_id` (decision 23), of the 17 TCSDU rows of the Potter file change (5 on page 3, 12 on page 4); row counts, rejects, statuses and every file total stay the same. The OCR method has its own word assembly and is not changed.
+
+## PR 5: finalize, standardize, match
+
+### 55. One method per file from the gate statuses, one row per distinct payment, verified needs a printed total
+
+Options considered:
+- Always use one method (say the LLM): simple, but pays for the model on every page, including clean text PDFs the free method reads perfectly.
+- Merge rows from all methods (union, or vote per row): can recover a row one method missed, but mixes error types, and a payment two methods read slightly differently becomes two rows. Hard to audit.
+- Recompute each method's sum against the printed total in `finalize` (the first version): a second copy of the quality gate (decision 32) that can disagree with it.
+- Pick one method per file from the statuses the gate already wrote (`files.extract_status`, `ocr_status`, `llm_status`), and take the printed total from `file_extracts.printed_total`.
+
+Chosen: the fourth. For each file the first of text, ocr, llm whose status is `done` is used. If none is `done`, the best of the rest, `suspect` before `partial` and in the same order. `failed`, `skipped`, `duplicate` and empty statuses contribute nothing. The rows of the chosen (file, method) are the distinct rows linked to it in `row_sources`, so `rows_final` has one row per distinct payment (primary key `row_id` and `extract_method`), not one per file. A year-to-date register repeats earlier payments: the 37 payments printed in two Cass files appear once, with `n_sources` 2, and the file totals therefore add up to more than `rows_final` (11,582,367.66 against 11,565,710.80, the 16,656.86 difference is those 37). Which files hold a row stays in `row_sources`, nothing is copied per file; `first_source_sha256` is only the smallest hash, for a quick look. `final_status` is `verified` only when the file's status is `done` and the register printed a total: the gate returns `done` when there is no printed total (the total check is skipped), and that is not a check passed. A row linked from several files takes the best status among them. `rows_final` and the three vendor tables are dropped and created again in one transaction on every run; a failure leaves the old tables. Weak spots: a method can match the total with two errors that cancel out, a `done` file with no rows still blocks the later methods, and `first_source_sha256` is not the earliest file.
+
+### 56. Name normalisation: a cut name is left alone, NA is a suffix, suffixes only come off the end
+
+Options considered:
+- No normalisation, match on the raw text: nothing is lost, but "ACME PAVING LLC" and "ACME PAVING, L.L.C." never meet.
+- Heavy normalisation (stemming, stop words, phonetic codes): merges more, but also merges different companies, and each rule is harder to defend.
+- A short fixed recipe in one file (`standardize.py`): uppercase, delete periods and apostrophes ("L.L.C." becomes "LLC", "O'BRIEN" "OBRIEN"), other punctuation to spaces, "&" to AND, expand SVCS, SVC, ASSOC, MGMT, DEPT, INTL, then drop legal suffixes from the end.
+- The same recipe, except that a name the register cut (flag `vendor_truncated`, Cass cuts at 23 characters) only gets the case and punctuation steps.
+
+Chosen: the fourth. The cut names showed real damage: "TEXAS ASSOCIATION OF CO" lost its last word, because CO at the end looked like the suffix (it is the start of COUNTIES), and "TEXAS DEPT OF STATE HEA" grew to 29 characters when DEPT was expanded, so it was no longer a prefix of the full name. `NA` (bank suffix, "WELLS FARGO BANK, N.A." and "TEXANA BANK NA") is added to the suffixes. Suffixes are removed only from the end, repeatedly ("ACME CO INC" becomes "ACME"), because a suffix word in the middle is part of the name: "CO OP SUPPLY" is not "OP SUPPLY". A name that is only a suffix keeps it. `vendor_name_raw` is never changed. Known costs: "ACME INC" and "ACME LLC" become one name, and two unrelated companies that differ only by suffix merge; "PC" or "NA" at the end can be a real word. In the real data normalisation joins 6 pairs of spellings before any scoring (PITNEY BOWES / INC, TEXANA BANK / NA, LIFENET / INC, two Potter SALARIES spellings, and WORKERS` / WORKERS' COMPENSATION INSURANCE).
+
+### 57. Thresholds are config: MERGE_AT 92 and REVIEW_AT 80, to be read from the data
+
+Options considered:
+- Hard-code 90 or 95 because it looks right: quick, and a number nobody can explain.
+- Tune on a labelled set of vendor pairs: the right method, but there is none yet.
+- Two thresholds in config (`MERGE_AT`, `REVIEW_AT`), and a table of the pairs between them that a person reads.
+
+Chosen: the third. A score of at least `MERGE_AT` merges, a score in `[REVIEW_AT, MERGE_AT)` goes to `vendor_review_pairs` with the reason "similar name", lower scores are ignored. The defaults are starting points. On the real data (633 names after normalisation) two pairs score above 92 and merge: RIVER VALLEY TRACTOR with RIVER VALLEY TRACTOR TE (93.0) and SNYDER JUDITH with SNYDER JUDITH F (92.9). The review band holds 8 pairs and mixes both kinds: GARNER KIM / GARNER KIM J (90.9) is probably one person and sits below the merge line, FINNEY COUNTY and GREENE COUNTY SHERIFFS DEPARTMENT (87.9) and SCOTT / STORER EQUIPMENT COMPANY (82.6) are different payees. Short names are sensitive: one character in a 10 character name costs about 10 points. So neither threshold can be moved to separate the two kinds; a person reads the table. The values are read from `.env`, and `crp match` prints the ones it used.
+
+### 58. Blocking: three keys, stop words, and a digit guard
+
+Options considered:
+- Compare every pair: exact, but quadratic in the number of names.
+- One key, the first 4 characters of the name with its words sorted (the first version): misses "SNYDER JUDITH" against "SNYDER JUDITH F" (92.9), because the sorted words start with F in one and JUDITH in the other.
+- Several keys, a pair is scored when it shares any one, and pairs are counted once: the sorted-words key, the first 4 characters of the first sorted word of 3+ letters that is not a stop word (AND, OF, THE, CITY, COUNTY, TEXAS, CO, INC, LLC, DEPARTMENT, DEPT), and the same for the first word as printed.
+- Always compare names that differ only in a number: "CONSTABLE PRECINCT 1" and "CONSTABLE PRECINCT 2" score 95 and "MUD 1" and "MUD 2" 80.
+
+Chosen: the third, plus a guard against the fourth. Names whose words with digits differ are never merged and never listed for review; a number is part of the identity. The third key (first word as printed) goes beyond the first-sorted-word rule: "JONES T THERESA" and "JONES T THERESA GALINDO" sort GALINDO first, so only the printed order brings them together (they score 78.9, below the review band, so they are compared and left apart). In the real data this gives 1,103 pairs scored, the largest block has 30 names, and the digit guard never fires. Blocking can only lose matches, never create wrong ones. What it still misses: a typo in the first letters of the first word ("AMARICAN PAVING", a test shows it), a word added in front that is not a stop word. `crp match` prints blocks with two or more names, the largest one and the pairs scored, and warns above 500 names in one block.
+
+### 59. Union-find, and the risk of chaining
+
+Options considered:
+- Merge each name into its best match only: depends on the order pairs are seen.
+- Hierarchical clustering with a distance cut: needs a distance matrix and has the same chaining problem under another name.
+- Union-find over every pair at or above `MERGE_AT`: every connected group becomes one vendor, no order effects.
+
+Chosen: the third. The risk is chaining: A matches B, B matches C, so A and C merge although they score below the threshold on their own; a test builds such a chain. The mitigation is reading the vendors with the most aliases (`vendors.n_aliases`) and raising `MERGE_AT`. A "similar name" review pair whose names ended up merged through a third is dropped, there is nothing left to decide. A "truncation prefix" pair (decision 64) is kept in review even then, because a merge through a third name still went against the rule.
+
+### 60. Matching stays inside one agency by default
+
+Options considered:
+- Match across all agencies: finds the same vendor in several places.
+- Match inside each agency only: safe, but the same company in two agencies stays two vendors.
+- A flag, `crp match --scope agency|global`, default `agency`.
+
+Chosen: the flag, default `agency`. The same name in two places is not evidence of the same company: SMITH CONSTRUCTION in a Texas county and a Missouri school district are likely two businesses, and a wrong merge quietly puts one company's payments on another's name. A test checks that two agencies with the same name stay apart by default and merge with `--scope global`. In global scope `vendors.agency_id` and `vendor_aliases.agency_id` are null and the review pairs have no agency. Going global safely would need something besides the name (a state, an address, a tax id), which a check register does not have.
+
+### 61. vendor_id is persisted: a cluster keeps the smallest id its members already had
+
+Options considered:
+- A counter: changes whenever data or row order changes.
+- A hash of the scope and the canonical name (the first version): the canonical name is the most frequent spelling, so a new register that tips the count changes the id of a vendor that did not change. RIVER VALLEY TRACTOR and RIVER VALLEY TRACTOR TE are the real case.
+- A table `vendor_ids(scope_key, vendor_name_norm, vendor_id, first_seen_at)` kept across runs. A cluster takes the smallest vendor_id any of its members had; with none, a new id is made (first 16 hex characters of the SHA-256 of the scope and the sorted member names).
+
+Chosen: the third. The canonical name (most frequent spelling, ties alphabetical) is for display and does not change the id. When two clusters would take the same id (a cluster that split), the one with more rows keeps it and the other gets a new one, so ids stay unique. When clusters merge, the smallest old id survives and the others are retired. `vendor_ids` is the only matching table that is not rebuilt, and it keeps names that have left the data, so a name that comes back gets its old id. `vendors`, `vendor_aliases`, `vendor_review_pairs` and `rows_final` are rebuilt. A test changes the counts and shows the id does not move; running `match` twice on the real data, and `finalize` plus `match` again, gives identical ids. Weak spot: the table lives in the same DuckDB file, so deleting the file loses the history.
+
+### 62. The agency master: public ids are not in the file yet
+
+Options considered:
+- Agency names typed into every source row: no master, and a spelling change breaks joins.
+- One master file (`agencies.csv`: `agency_id`, `name`, `aliases` separated by `;`) that everything else points to by `agency_id`.
+- A full reference table of public ids from the start: right in the end, but each id has to be looked up and checked, and a wrong one is worse than none.
+
+Chosen: the second. `agencies.csv` is the one place for agency names and aliases; `sources.csv` and `rows_final` carry only `agency_id`. The separator is `;`: the first version of the file used `|`, and nothing reads `|`. NCES and Census government ids are not in the file yet. `crp agencies check` fails on a missing or duplicate `agency_id`, a missing name, a name or alias that belongs to two agencies, an `agency_id` in `sources.csv` or in `rows_final` that is not in the master. It reads files and one table and changes nothing. To map to public data later: add columns such as `nces_id` (school districts, NCES Common Core of Data), `census_gov_id` (Census Bureau government unit id, for counties, cities and special districts), `state` and `type`, keeping `agency_id` as the key so no existing row changes. The check does not yet know what a correct public id looks like.
+
+### 63. Payroll and account-category payees are tagged, not removed (owner decision)
+
+Options considered:
+- Drop them from `rows_final`: the vendor list gets cleaner, but totals no longer match the registers and the payments disappear.
+- Leave them as vendors: Cass's "CASS COUNTY PAYROLL ACC" is the largest "vendor" (4.04 million), and Potter's SALARY- and SALARIES- lines, GROUP INSURANCE, RETIREMENT and SOCIAL SECURITY TAX are not businesses.
+- Tag each row with `payee_kind` (vendor, payroll, tax_benefit, government) from rules in an editable file, and keep every row.
+
+Chosen: the third. `payee_kinds.csv` has one rule per line (`agency_id` or `*`, match type exact, prefix, contains or regex, the pattern tested against `vendor_name_norm`, the kind and a note); the first matching rule wins and no match means `vendor`. The file is short and conservative: the Cass payroll account, Potter's SALARY and SALARIES lines, Potter's account categories (group insurance, retirement, social security tax, unemployment and workers' compensation insurance), the TAC health benefit pool, and `government` only where unambiguous (Cass County's own offices, "CITY OF ...", the Comptroller, TDCJ, a sheriff, a county clerk, treasurer or constable). A bare county name (RANDALL COUNTY), an association of sheriff's deputies or an insurer is left as `vendor`. `payee_kind` is on `rows_final` and `vendors` (the kind with the most rows). Rows stay in every total. A rule edit takes effect on the next `crp finalize`. On the real data: vendor 5,591 rows (4,616,740.59), payroll 244 (5,229,788.39), tax_benefit 552 (1,256,507.97), government 259 (462,673.85). Weak spot: the rules were written from these two agencies and will miss other spellings in new ones.
+
+### 64. A cut name that is a prefix of another name goes to review, never merged (owner decision)
+
+Options considered:
+- Score cut names like any other: "TEXAS ASSOCIATION OF CO" against "TEXAS ASSOCIATION OF COUNTIES" scores 88.5, in the review band, and a longer prefix such as "SOUTHWESTERN ELECTRIC P" against "SOUTHWESTERN ELECTRIC PW" scores above 92 and would merge on a guess.
+- Always merge a cut name into the longer name it starts: the cut is a real prefix, but a prefix fits several names ("CASS COUNTY DISTRICT AT" and "CASS COUNTY DISTRICT CL" are different offices).
+- Send the pair to `vendor_review_pairs` with the reason "truncation prefix", whatever the score, and never merge it automatically.
+
+Chosen: the third. A name with the `vendor_truncated` flag (on any of its rows) that is a string prefix of another name in the same agency makes one pair, found by a sorted-name scan so no shared block is needed; the digit guard still applies. The score is stored but does not decide. The real data has no such pair (cut names in Cass have no longer spelling there), so this is covered by tests and not yet by real data. The review table is not yet read by anything: a person's decision is not stored, so the same pair is listed again on the next run.

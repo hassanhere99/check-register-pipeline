@@ -10,3 +10,4 @@ data/*.duckdb.wal
 .pr/
 data/eval/
 data/gold/draft_*.csv
+.DS_Store

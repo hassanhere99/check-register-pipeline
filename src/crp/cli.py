@@ -7,11 +7,15 @@ import typer
 
 from crp import evaluate as ev
 from crp import gold as goldmod
+from crp.agencies import check_agencies, final_agency_ids, read_agencies
 from crp.config import get_settings
 from crp.crawl import Crawler, read_sources
 from crp.extract.layouts import GENERIC, LAYOUTS
 from crp.extract.runner import run_text
+from crp.finalize import finalize as finalize_rows
 from crp.manifest import Manifest
+from crp.match import BIG_BLOCK, match_vendors
+from crp.payee_kinds import read_rules
 from crp.staging import Staging
 from crp.validate import Rules, summarize, validate_all
 
@@ -19,6 +23,8 @@ METHODS = ("text", "ocr", "llm")
 DEFAULT_GOLD = Path("data/gold/gold_rows.csv")
 
 app = typer.Typer(help="check-register-pipeline", no_args_is_help=True)
+agencies_app = typer.Typer(help="The agency master (agencies.csv)", no_args_is_help=True)
+app.add_typer(agencies_app, name="agencies")
 
 
 @app.callback()
@@ -276,4 +282,96 @@ def gold_check(
     typer.echo(f"{len(rows)} rows on {n_pages} pages")
     if bad:
         typer.echo(f"{bad} check totals do not agree: compare those rows with the PDF.", err=True)
+        raise typer.Exit(1)
+
+
+@app.command()
+def finalize() -> None:
+    """One row per distinct payment into rows_final, from one method per file. Rebuilt each run."""
+    settings = get_settings(require_email=False)
+    if not settings.payee_kinds_csv.exists():
+        typer.echo(f"No payee kind rules at {settings.payee_kinds_csv}.", err=True)
+        raise typer.Exit(2)
+    rules = read_rules(settings.payee_kinds_csv)
+    manifest = Manifest(settings.db_path)
+    try:
+        s = finalize_rows(manifest.con, rules)
+    finally:
+        manifest.close()
+    used = ", ".join(f"{m}={n}" for m, n in s["files"].items())
+    typer.echo(f"files by chosen method: {used}; contributing nothing: {s['unused_files']}")
+    typer.echo(f"{'agency':<12}{'status':<12}{'payee_kind':<13}{'rows':>8}{'total':>16}")
+    for agency, status, kind, n, total in s["groups"]:
+        typer.echo(f"{agency:<12}{status:<12}{kind:<13}{n:>8}{total:>16,.2f}")
+    typer.echo(f"rows_final: {s['rows']} rows ({s['multi_source']} linked to more than one file)")
+    typer.echo("vendors tables are now empty. Run `crp match` next, it fills vendor_id.")
+
+
+@app.command()
+def match(
+    scope: Annotated[
+        str, typer.Option("--scope", help="agency (default): vendors never merge across agencies")
+    ] = "agency",
+) -> None:
+    """Standardised vendor names -> vendors. Needs `crp finalize` first."""
+    if scope not in ("agency", "global"):
+        typer.echo(f"Unknown scope {scope!r}. Use agency or global.", err=True)
+        raise typer.Exit(2)
+    settings = get_settings(require_email=False)
+    manifest = Manifest(settings.db_path)
+    try:
+        Staging(manifest.con)
+        if not manifest.con.execute("SELECT count(*) FROM rows_final").fetchone()[0]:
+            typer.echo("rows_final is empty. Run `crp finalize` first.", err=True)
+            raise typer.Exit(2)
+        try:
+            s = match_vendors(manifest.con, settings.merge_at, settings.review_at, scope)
+        except ValueError as e:
+            typer.echo(str(e), err=True)
+            raise typer.Exit(2) from None
+    finally:
+        manifest.close()
+    typer.echo(f"scope={scope} merge_at={settings.merge_at:g} review_at={settings.review_at:g}")
+    typer.echo(
+        f"rows: {s['rows']}, names before merge: {s['names']}, vendors after merge: {s['vendors']}"
+    )
+    typer.echo(
+        f"blocks: {s['blocks']}, largest: {s['largest_key']!r} with {s['largest_size']} names, "
+        f"pairs scored: {s['pairs_scored']}"
+    )
+    if s["largest_size"] > BIG_BLOCK:
+        typer.echo(
+            f"WARNING largest block has more than {BIG_BLOCK} names, matching will be slow "
+            "and the key is too coarse for this data",
+            err=True,
+        )
+    by_reason = ", ".join(f"{r}: {n}" for r, n in sorted(s["review_by_reason"].items()))
+    typer.echo(
+        f"review pairs (not merged): {s['review_pairs']} ({by_reason}), "
+        "see table vendor_review_pairs"
+    )
+
+
+@agencies_app.command("check")
+def agencies_check() -> None:
+    """Check agencies.csv against sources.csv and rows_final. Exit 1 if anything is wrong."""
+    settings = get_settings(require_email=False)
+    if not settings.agencies_csv.exists():
+        typer.echo(f"No agency master at {settings.agencies_csv}.", err=True)
+        raise typer.Exit(2)
+    agencies = read_agencies(settings.agencies_csv)
+    source_ids = {s.agency_id for s in read_sources(settings.sources_csv)}
+    final_ids: set[str] = set()
+    if settings.db_path.exists():
+        manifest = Manifest(settings.db_path)
+        try:
+            Staging(manifest.con)
+            final_ids = final_agency_ids(manifest.con)
+        finally:
+            manifest.close()
+    problems = check_agencies(agencies, source_ids, final_ids)
+    for p in problems:
+        typer.echo(f"PROBLEM {p}")
+    typer.echo(f"{len(agencies)} agencies, {len(problems)} problem(s)")
+    if problems:
         raise typer.Exit(1)

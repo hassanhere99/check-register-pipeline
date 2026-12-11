@@ -128,6 +128,88 @@ WHERE NOT EXISTS (
 )
 """
 
+# Kept across runs (decision 61): the id a vendor name had the last time `crp match` ran.
+VENDOR_IDS = """
+CREATE TABLE IF NOT EXISTS vendor_ids (
+    scope_key        VARCHAR NOT NULL,
+    vendor_name_norm VARCHAR NOT NULL,
+    vendor_id        VARCHAR NOT NULL,
+    first_seen_at    TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (scope_key, vendor_name_norm)
+)
+"""
+
+# Derived tables. finalize.py and match.py drop and recreate them on every run, so these are
+# the only place their columns are written down. Staging creates them empty so queries work
+# before the first run.
+ROWS_FINAL = """
+CREATE TABLE rows_final (
+    row_id               VARCHAR NOT NULL,
+    extract_method       VARCHAR NOT NULL,
+    agency_id            VARCHAR NOT NULL,
+    payment_date         DATE    NOT NULL,
+    check_number         VARCHAR NOT NULL,
+    vendor_name_raw      VARCHAR NOT NULL,
+    vendor_name_norm     VARCHAR NOT NULL,
+    amount               DECIMAL(18, 2) NOT NULL,
+    description          VARCHAR,
+    flags                VARCHAR,
+    account_number       VARCHAR,
+    account_name         VARCHAR,
+    fund                 VARCHAR,
+    department           VARCHAR,
+    invoice_number       VARCHAR,
+    n_sources            INTEGER NOT NULL,
+    first_source_sha256  VARCHAR NOT NULL,
+    final_status         VARCHAR NOT NULL,
+    vendor_id            VARCHAR,
+    payee_kind           VARCHAR NOT NULL,
+    PRIMARY KEY (row_id, extract_method)
+)
+"""
+VENDORS = """
+CREATE TABLE vendors (
+    vendor_id       VARCHAR NOT NULL,
+    agency_id       VARCHAR,
+    canonical_name  VARCHAR NOT NULL,
+    n_aliases       INTEGER NOT NULL,
+    n_rows          INTEGER NOT NULL,
+    total_amount    DECIMAL(18, 2) NOT NULL,
+    payee_kind      VARCHAR NOT NULL
+)
+"""
+VENDOR_ALIASES = """
+CREATE TABLE vendor_aliases (
+    agency_id        VARCHAR,
+    vendor_name_norm VARCHAR NOT NULL,
+    vendor_id        VARCHAR NOT NULL,
+    n_rows           INTEGER NOT NULL
+)
+"""
+VENDOR_REVIEW_PAIRS = """
+CREATE TABLE vendor_review_pairs (
+    agency_id VARCHAR,
+    name_a    VARCHAR NOT NULL,
+    name_b    VARCHAR NOT NULL,
+    score     DOUBLE  NOT NULL,
+    reason    VARCHAR NOT NULL
+)
+"""
+DERIVED = {
+    "rows_final": ROWS_FINAL,
+    "vendors": VENDORS,
+    "vendor_aliases": VENDOR_ALIASES,
+    "vendor_review_pairs": VENDOR_REVIEW_PAIRS,
+}
+
+
+def recreate(con: duckdb.DuckDBPyConnection, *tables: str) -> None:
+    """DROP TABLE IF EXISTS then CREATE each named derived table."""
+    for t in tables:
+        con.execute(f"DROP TABLE IF EXISTS {t}")
+        con.execute(DERIVED[t])
+
+
 ROW_COLUMNS = (
     "row_id, extract_method, agency_id, source_sha256, page, payment_date, check_number, "
     "vendor_name, amount, description, wrap_lines, account_number, account_name, fund, "
@@ -178,8 +260,10 @@ class Staging:
         for statement in SOURCE_MIGRATIONS:
             con.execute(statement)
         con.execute(BACKFILL_SOURCES)  # rows staged before row_sources existed
-        for statement in (OCR_PAGES, LLM_CALLS, VALIDATION_RESULTS):
+        for statement in (OCR_PAGES, LLM_CALLS, VALIDATION_RESULTS, VENDOR_IDS):
             con.execute(statement)
+        for t, ddl in DERIVED.items():
+            con.execute(ddl.replace(f"CREATE TABLE {t}", f"CREATE TABLE IF NOT EXISTS {t}", 1))
 
     def replace_file(
         self,

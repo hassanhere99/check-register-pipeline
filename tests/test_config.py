@@ -181,3 +181,21 @@ def test_real_environment_beats_dotenv(monkeypatch, tmp_path):
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     (tmp_path / ".env").write_text("LLM_PROVIDER=openai  # nope\n")
     assert get_settings(require_email=False).llm_provider == "anthropic"
+
+
+def test_matching_settings_have_defaults_and_read_the_environment(monkeypatch):
+    monkeypatch.setenv("CONTACT_EMAIL", "me@example.org")
+    s = get_settings()
+    assert (s.merge_at, s.review_at) == (92, 80) and s.payee_kinds_csv.name == "payee_kinds.csv"
+    monkeypatch.setenv("MERGE_AT", "95.5")
+    monkeypatch.setenv("REVIEW_AT", "85")
+    monkeypatch.setenv("PAYEE_KINDS_CSV", "mine.csv")
+    s = get_settings()
+    assert (s.merge_at, s.review_at, str(s.payee_kinds_csv)) == (95.5, 85, "mine.csv")
+
+
+def test_a_bad_threshold_is_refused(monkeypatch):
+    monkeypatch.setenv("CONTACT_EMAIL", "me@example.org")
+    monkeypatch.setenv("MERGE_AT", "high")
+    with pytest.raises(SystemExit, match="MERGE_AT"):
+        get_settings()
