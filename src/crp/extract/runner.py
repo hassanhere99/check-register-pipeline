@@ -4,7 +4,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from crp.extract import llm, ocr
+from crp.extract.quality import assess
 from crp.extract.text_pdf import METHOD, extract_pdf
 from crp.manifest import Manifest
 from crp.staging import Staging
@@ -17,134 +17,86 @@ class Summary:
     files: int = 0
     failed: int = 0
     pages: int = 0
-    scanned_skipped: int = 0  # text method: pages it could not read (the OCR and LLM methods can)
-    pages_read: int = 0  # ocr and llm: pages actually sent to the method
+    scanned_skipped: int = 0  # left for PR 3 (OCR)
     rows: int = 0
     rejects: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
+    suspect: int = 0
+    skipped: int = 0  # recognised layout that is not extracted on purpose
+    duplicate: int = 0  # same text as another file
 
     def line(self) -> str:
-        out = (
+        return (
             f"files={self.files} failed={self.failed} pages={self.pages} "
-            f"scanned_pages_skipped={self.scanned_skipped} rows={self.rows} rejects={self.rejects}"
+            f"scanned_pages_skipped={self.scanned_skipped} rows={self.rows} rejects={self.rejects} "
+            f"suspect={self.suspect} skipped={self.skipped} duplicate={self.duplicate}"
         )
-        if self.pages_read:
-            out += f" pages_read={self.pages_read}"
-        if self.input_tokens or self.output_tokens:
-            out += f" input_tokens={self.input_tokens} output_tokens={self.output_tokens}"
-        return out
 
 
-def run_text(manifest: Manifest, *, agency: str | None = None, force: bool = False) -> Summary:
+def run_text(
+    manifest: Manifest,
+    *,
+    agency: str | None = None,
+    force: bool = False,
+    retry_failed: bool = False,
+    layouts: dict[str, str] | None = None,
+) -> Summary:
+    """layouts maps agency_id to a layout name that overrides detection (sources.csv)."""
     staging = Staging(manifest.con)
+    con = manifest.con
     summary = Summary()
-    for f in manifest.files_to_extract(agency, force):
+    for f in manifest.files_to_extract(agency, force, retry_failed):
         summary.files += 1
         try:
-            result = extract_pdf(Path(f.raw_path), f.agency_id, f.sha256)
-        except Exception as e:  # a corrupt or encrypted PDF must not stop the other files
-            log.error("failed %s: %s", f.url, e)
-            manifest.set_extract_status(f.url, f.sha256, "failed")
+            result = extract_pdf(
+                Path(f.raw_path), f.agency_id, f.sha256, (layouts or {}).get(f.agency_id)
+            )
+            status, reason = assess(result)
+            rows, rejects = result.rows, result.rejects
+            duplicate_of = None
+            if status in ("done", "suspect", "partial") and result.text_sha256:
+                duplicate_of = staging.other_file_with_text(result.text_sha256, METHOD, f.sha256)
+            if duplicate_of:
+                status, reason = "duplicate", f"identical text to file {duplicate_of}"
+                rows, rejects = [], []  # the other file already staged these payments
+            # Rows, rejects and status commit together or not at all.
+            con.execute("BEGIN")
+            try:
+                staging.replace_file(
+                    f.sha256, METHOD, rows, rejects,
+                    pages=result.pages, scanned_pages=len(result.scanned_pages),
+                    printed_total=result.printed_total, layout=result.layout,
+                    text_sha256=result.text_sha256 or None, duplicate_of=duplicate_of,
+                    manage_transaction=False,
+                )  # fmt: skip
+                manifest.set_extract_status(f.url, f.sha256, status, reason)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+        except Exception as e:  # one bad file (corrupt PDF, DB error) must not stop the others
+            message = f"{type(e).__name__}: {e}"[:500]
+            log.error("failed %s: %s", f.url, message)
+            try:
+                manifest.set_extract_status(f.url, f.sha256, "failed", message)
+            except Exception:
+                log.exception("could not record the failure of %s", f.url)
             summary.failed += 1
             continue
-        staging.replace_file(
-            f.sha256, METHOD, result.rows, result.rejects,
-            pages=result.pages, scanned_pages=len(result.scanned_pages),
-            printed_total=result.printed_total,
-        )  # fmt: skip
-        status = "partial" if result.scanned_pages else "done"
-        manifest.set_extract_status(f.url, f.sha256, status)
         log.info(
-            "%s %s: %d rows, %d rejects, scanned pages %s",
-            status,
-            f.url,
-            len(result.rows),
-            len(result.rejects),
-            result.scanned_pages or "none",
-        )
+            "%s %s [%s]: %d rows, %d rejects, scanned pages %s%s",
+            status, f.url, result.layout, len(rows), len(rejects),
+            result.scanned_pages or "none", f" ({reason})" if reason else "",
+        )  # fmt: skip
         summary.pages += result.pages
         summary.scanned_skipped += len(result.scanned_pages)
-        summary.rows += len(result.rows)
-        summary.rejects += len(result.rejects)
-    return summary
-
-
-def run_ocr(
-    manifest: Manifest,
-    *,
-    agency: str | None = None,
-    force: bool = False,
-    dpi: int = ocr.DEFAULT_DPI,
-    all_pages: bool = False,
-) -> Summary:
-    """ocr_status: done, skipped (nothing to OCR) or failed. Idempotent per file."""
-    staging = Staging(manifest.con)
-    summary = Summary()
-    for f in manifest.files_to_extract(agency, force, "ocr_status"):
-        summary.files += 1
-        try:
-            result = ocr.extract_pdf_ocr(
-                Path(f.raw_path), f.agency_id, f.sha256, dpi=dpi, all_pages=all_pages
-            )
-        except Exception as e:
-            log.error("ocr failed %s: %s", f.url, e)
-            manifest.set_status(f.url, f.sha256, "failed", "ocr_status")
+        summary.rows += len(rows)
+        summary.rejects += len(rejects)
+        if status == "suspect":
+            summary.suspect += 1
+        elif status == "skipped":
+            summary.skipped += 1
+        elif status == "duplicate":
+            summary.duplicate += 1
+        elif status == "failed":
             summary.failed += 1
-            continue
-        staging.replace_file(
-            f.sha256, ocr.METHOD, result.rows, result.rejects,
-            pages=result.pages, scanned_pages=len(result.scanned_pages),
-            printed_total=result.printed_total, pages_extracted=len(result.ocr_pages),
-        )  # fmt: skip
-        staging.replace_ocr_pages(f.sha256, result.page_stats)
-        status = "done" if result.ocr_pages else "skipped"
-        manifest.set_status(f.url, f.sha256, status, "ocr_status")
-        log.info(
-            "ocr %s %s: %d rows, %d rejects", status, f.url, len(result.rows), len(result.rejects)
-        )
-        summary.pages += result.pages
-        summary.pages_read += len(result.ocr_pages)
-        summary.rows += len(result.rows)
-        summary.rejects += len(result.rejects)
-    return summary
-
-
-def run_llm(
-    manifest: Manifest,
-    extractor: llm.LlmExtractor,
-    *,
-    agency: str | None = None,
-    force: bool = False,
-) -> Summary:
-    """llm_status: done, partial (a page failed after retries) or failed."""
-    staging = Staging(manifest.con)
-    summary = Summary()
-    for f in manifest.files_to_extract(agency, force, "llm_status"):
-        summary.files += 1
-        try:
-            result = extractor.extract_pdf(Path(f.raw_path), f.agency_id, f.sha256)
-        except Exception as e:  # e.g. a bad API key, or a PDF that cannot be opened
-            log.error("llm failed %s: %s", f.url, e)
-            manifest.set_status(f.url, f.sha256, "failed", "llm_status")
-            summary.failed += 1
-            continue
-        staging.replace_file(
-            f.sha256, llm.METHOD, result.rows, result.rejects,
-            pages=result.pages, scanned_pages=len(result.scanned_pages),
-            printed_total=result.printed_total,
-            pages_extracted=result.pages - len(result.failed_pages),
-        )  # fmt: skip
-        staging.add_llm_calls(f.sha256, result.calls)
-        status = "partial" if result.failed_pages else "done"
-        manifest.set_status(f.url, f.sha256, status, "llm_status")
-        log.info(
-            "llm %s %s: %d rows, %d rejects", status, f.url, len(result.rows), len(result.rejects)
-        )
-        summary.pages += result.pages
-        summary.pages_read += result.pages - len(result.failed_pages)
-        summary.rows += len(result.rows)
-        summary.rejects += len(result.rejects)
-        summary.input_tokens += sum(c.input_tokens for c in result.calls)
-        summary.output_tokens += sum(c.output_tokens for c in result.calls)
     return summary

@@ -20,7 +20,6 @@ SCHEMA = [
         amount          DECIMAL(18, 2) NOT NULL,
         description     VARCHAR,
         wrap_lines      INTEGER NOT NULL DEFAULT 0,
-        seq             INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (row_id, extract_method)
     )
     """,
@@ -42,77 +41,55 @@ SCHEMA = [
         pages           INTEGER NOT NULL,
         scanned_pages   INTEGER NOT NULL,
         printed_total   DECIMAL(18, 2),
-        pages_extracted INTEGER,
         PRIMARY KEY (source_sha256, extract_method)
     )
     """,
-    # Every file a row appeared in, so a file's own rows are known even when a later file
-    # (year-to-date registers repeat old rows) took the row over in rows_extracted.
-    """
-    CREATE TABLE IF NOT EXISTS file_rows (
-        source_sha256   VARCHAR NOT NULL,
-        row_id          VARCHAR NOT NULL,
-        extract_method  VARCHAR NOT NULL,
-        page            INTEGER NOT NULL,
-        seq             INTEGER NOT NULL,
-        PRIMARY KEY (source_sha256, row_id, extract_method)
-    )
-    """,
-    # OCR only: how each page was rendered and how long tesseract took.
-    """
-    CREATE TABLE IF NOT EXISTS ocr_pages (
-        source_sha256   VARCHAR NOT NULL,
-        page            INTEGER NOT NULL,
-        dpi             INTEGER NOT NULL,
-        ocr_seconds     DOUBLE  NOT NULL,
-        PRIMARY KEY (source_sha256, page)
-    )
-    """,
-    # One row per API call, kept across re-runs because every call was paid for.
-    """
-    CREATE TABLE IF NOT EXISTS llm_calls (
-        source_sha256   VARCHAR NOT NULL,
-        page            INTEGER NOT NULL,
-        extract_method  VARCHAR NOT NULL,
-        input_kind      VARCHAR NOT NULL,
-        model           VARCHAR NOT NULL,
-        input_tokens    INTEGER NOT NULL,
-        output_tokens   INTEGER NOT NULL,
-        latency_seconds DOUBLE  NOT NULL,
-        created_at      TIMESTAMPTZ NOT NULL
-    )
-    """,
-    # One row per check run. validate.py replaces a method's rows on every run.
-    """
-    CREATE TABLE IF NOT EXISTS validation_results (
-        scope           VARCHAR NOT NULL,
-        source_sha256   VARCHAR NOT NULL,
-        row_id          VARCHAR,
-        extract_method  VARCHAR NOT NULL,
-        check_name      VARCHAR NOT NULL,
-        passed          BOOLEAN NOT NULL,
-        detail          VARCHAR NOT NULL
-    )
-    """,
 ]
-# Columns added after the first release of a table. CREATE IF NOT EXISTS leaves old files alone.
+
+# Added after the first PR 2 version. Each ALTER is a no-op on a database that has the column.
 MIGRATIONS = [
-    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS seq INTEGER DEFAULT 0",
-    "ALTER TABLE file_extracts ADD COLUMN IF NOT EXISTS pages_extracted INTEGER",
+    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS account_number VARCHAR",
+    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS account_name VARCHAR",
+    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS fund VARCHAR",
+    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS department VARCHAR",
+    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS invoice_number VARCHAR",
+    "ALTER TABLE rows_extracted ADD COLUMN IF NOT EXISTS flags VARCHAR",
+    "ALTER TABLE file_extracts ADD COLUMN IF NOT EXISTS layout VARCHAR",
+    "ALTER TABLE file_extracts ADD COLUMN IF NOT EXISTS text_sha256 VARCHAR",
+    "ALTER TABLE file_extracts ADD COLUMN IF NOT EXISTS duplicate_of VARCHAR",
 ]
+
+# Which files contain a payment. rows_extracted.source_sha256 is only "a file that has it".
+ROW_SOURCES = """
+CREATE TABLE IF NOT EXISTS row_sources (
+    row_id          VARCHAR NOT NULL,
+    extract_method  VARCHAR NOT NULL,
+    source_sha256   VARCHAR NOT NULL,
+    PRIMARY KEY (row_id, extract_method, source_sha256)
+)
+"""
+BACKFILL_SOURCES = """
+INSERT INTO row_sources
+SELECT r.row_id, r.extract_method, r.source_sha256 FROM rows_extracted r
+WHERE NOT EXISTS (
+    SELECT 1 FROM row_sources s WHERE s.row_id = r.row_id AND s.extract_method = r.extract_method
+)
+"""
 
 ROW_COLUMNS = (
     "row_id, extract_method, agency_id, source_sha256, page, payment_date, check_number, "
-    "vendor_name, amount, description, wrap_lines, seq"
+    "vendor_name, amount, description, wrap_lines, account_number, account_name, fund, "
+    "department, invoice_number, flags"
 )
 REJECT_COLUMNS = "agency_id, source_sha256, page, raw_line, reason, extract_method"
 
 
-def _row_params(r: ExtractedRow, seq: int) -> list:
+def _row_params(r: ExtractedRow) -> list:
     return [
         r.row_id, r.extract_method, r.agency_id, r.source_sha256, r.page,
         r.payment_date, r.check_number, r.vendor_name, r.amount, r.description,
-        r.wrap_lines, seq,
+        r.wrap_lines, r.account_number, r.account_name, r.fund, r.department,
+        r.invoice_number, r.flags,
     ]  # fmt: skip
 
 
@@ -123,8 +100,12 @@ def _reject_params(r: RejectedRow) -> list:
 class Staging:
     def __init__(self, con: duckdb.DuckDBPyConnection):
         self.con = con
-        for statement in SCHEMA + MIGRATIONS:
+        for statement in SCHEMA:
             con.execute(statement)
+        for statement in MIGRATIONS:
+            con.execute(statement)
+        con.execute(ROW_SOURCES)
+        con.execute(BACKFILL_SOURCES)  # rows staged before row_sources existed
 
     def replace_file(
         self,
@@ -136,27 +117,51 @@ class Staging:
         pages: int,
         scanned_pages: int,
         printed_total: Decimal | None,
-        pages_extracted: int | None = None,
+        layout: str | None = None,
+        text_sha256: str | None = None,
+        duplicate_of: str | None = None,
+        manage_transaction: bool = True,
     ) -> None:
         """Swap in this file's output for one method. Running it twice gives the same tables.
 
-        pages_extracted is how many pages the method really read. validate.py only compares the
-        row sum with the printed total when that is every page. Text extraction skips scanned
-        pages, so its default is pages minus scanned_pages.
+        A row is shared by every file that contains it (row_sources). Replacing a file removes
+        only that file's links, and a row only when no file links to it any more. With
+        manage_transaction=False the caller has opened the transaction, so it can commit more
+        (the manifest status) together with the rows.
         """
-        if pages_extracted is None:
-            pages_extracted = pages - scanned_pages
         c = self.con
-        c.execute("BEGIN")
+        if manage_transaction:
+            c.execute("BEGIN")
         try:
+            # Rows this file used to link to. One set-based pass: files have thousands of rows.
+            c.execute("DROP TABLE IF EXISTS _old_links")
             c.execute(
-                "DELETE FROM rows_extracted WHERE source_sha256 = ? AND extract_method = ?",
+                "CREATE TEMP TABLE _old_links AS SELECT row_id FROM row_sources "
+                "WHERE source_sha256 = ? AND extract_method = ?",
                 [sha256, method],
             )
             c.execute(
-                "DELETE FROM file_rows WHERE source_sha256 = ? AND extract_method = ?",
+                "DELETE FROM row_sources WHERE source_sha256 = ? AND extract_method = ?",
                 [sha256, method],
             )
+            c.execute(
+                "DELETE FROM rows_extracted WHERE extract_method = ? "
+                "AND row_id IN (SELECT row_id FROM _old_links) AND NOT EXISTS ("
+                "SELECT 1 FROM row_sources s WHERE s.row_id = rows_extracted.row_id "
+                "AND s.extract_method = rows_extracted.extract_method)",
+                [method],
+            )
+            # A row kept for another file must not point at this file any more.
+            c.execute(
+                "UPDATE rows_extracted SET source_sha256 = ("
+                "SELECT min(s.source_sha256) FROM row_sources s "
+                "WHERE s.row_id = rows_extracted.row_id "
+                "AND s.extract_method = rows_extracted.extract_method) "
+                "WHERE extract_method = ? AND source_sha256 = ? "
+                "AND row_id IN (SELECT row_id FROM _old_links)",
+                [method, sha256],
+            )
+            c.execute("DROP TABLE _old_links")
             c.execute(
                 "DELETE FROM rows_rejected WHERE source_sha256 = ? AND extract_method = ?",
                 [sha256, method],
@@ -165,16 +170,16 @@ class Staging:
                 "DELETE FROM file_extracts WHERE source_sha256 = ? AND extract_method = ?",
                 [sha256, method],
             )
-            # INSERT OR REPLACE: a payment already staged from an overlapping file is kept once.
             if rows:  # executemany refuses an empty list
+                # First file to stage a payment keeps the row; later files only add a link.
                 c.executemany(
-                    f"INSERT OR REPLACE INTO rows_extracted ({ROW_COLUMNS}) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    [_row_params(r, i) for i, r in enumerate(rows)],
+                    f"INSERT INTO rows_extracted ({ROW_COLUMNS}) "
+                    f"VALUES ({','.join('?' * 17)}) ON CONFLICT DO NOTHING",
+                    [_row_params(r) for r in rows],
                 )
                 c.executemany(
-                    "INSERT INTO file_rows VALUES (?,?,?,?,?)",
-                    [[sha256, r.row_id, method, r.page, i] for i, r in enumerate(rows)],
+                    "INSERT INTO row_sources VALUES (?,?,?) ON CONFLICT DO NOTHING",
+                    [[r.row_id, method, sha256] for r in rows],
                 )
             if rejects:
                 c.executemany(
@@ -182,29 +187,26 @@ class Staging:
                     [_reject_params(r) for r in rejects],
                 )
             c.execute(
-                "INSERT INTO file_extracts VALUES (?,?,?,?,?,?)",
-                [sha256, method, pages, scanned_pages, printed_total, pages_extracted],
-            )
-            c.execute("COMMIT")
+                "INSERT INTO file_extracts (source_sha256, extract_method, pages, scanned_pages, "
+                "printed_total, layout, text_sha256, duplicate_of) VALUES (?,?,?,?,?,?,?,?)",
+                [sha256, method, pages, scanned_pages, printed_total, layout, text_sha256,
+                 duplicate_of],
+            )  # fmt: skip
+            if manage_transaction:
+                c.execute("COMMIT")
         except Exception:
-            c.execute("ROLLBACK")
+            if manage_transaction:
+                c.execute("ROLLBACK")
             raise
 
-    def replace_ocr_pages(self, sha256: str, pages: list[tuple[int, int, float]]) -> None:
-        """pages: (page, dpi, seconds)."""
-        self.con.execute("DELETE FROM ocr_pages WHERE source_sha256 = ?", [sha256])
-        if pages:
-            self.con.executemany(
-                "INSERT INTO ocr_pages VALUES (?,?,?,?)", [[sha256, *p] for p in pages]
-            )
-
-    def add_llm_calls(self, sha256: str, calls: list) -> None:
-        if calls:
-            self.con.executemany(
-                "INSERT INTO llm_calls VALUES (?,?,?,?,?,?,?,?,?)",
-                [
-                    [sha256, c.page, "llm", c.input_kind, c.model, c.input_tokens,
-                     c.output_tokens, c.latency_seconds, c.created_at]
-                    for c in calls
-                ],
-            )  # fmt: skip
+    def other_file_with_text(self, text_sha256: str, method: str, own_sha256: str) -> str | None:
+        """sha256 of another extracted file whose normalised text is identical, if any."""
+        row = self.con.execute(
+            "SELECT e.source_sha256 FROM file_extracts e "
+            "JOIN files f ON f.sha256 = e.source_sha256 "
+            "WHERE e.text_sha256 = ? AND e.extract_method = ? AND e.source_sha256 <> ? "
+            "AND e.duplicate_of IS NULL AND f.extract_status IN ('done', 'suspect', 'partial') "
+            "ORDER BY e.source_sha256 LIMIT 1",
+            [text_sha256, method, own_sha256],
+        ).fetchone()
+        return row[0] if row else None

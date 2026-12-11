@@ -1,6 +1,6 @@
 # Decisions
 
-Each entry is a choice made in a PR. Status stays PROPOSED until the owner confirms it.
+Each entry is a choice made in a PR and confirmed by the owner.
 
 ## PR 1: scaffold, manifest, crawler
 
@@ -13,8 +13,6 @@ Options considered:
 
 Chosen: DuckDB. The same engine holds the manifest now and staging tables later, and the primary key gives idempotency for free. The single-writer limit is fine for a sequential batch job.
 
-Status: PROPOSED, owner to confirm
-
 ### 2. Manifest key is (url, sha256), SHA-256 of the raw bytes
 
 Options considered:
@@ -24,18 +22,14 @@ Options considered:
 
 Chosen: (url, sha256). Registers get corrected and re-posted, and we want both versions so the pipeline can say which one a row came from. SHA-256 over MD5/SHA-1 because it costs nothing at this file size and nobody has to explain a collision argument.
 
-Status: PROPOSED, owner to confirm
-
 ### 3. File type comes from the bytes, not the URL or Content-Type
 
 Options considered:
 - Trust the URL extension: free, wrong for login pages and error pages served at a .pdf URL.
 - Trust the Content-Type header: better, but many small government servers send application/octet-stream or the wrong type.
-- Sniff the first bytes (%PDF, PK zip with xl/workbook.xml, HTML markers): a few lines of code, matches what the file really is.
+- Sniff the first bytes (%PDF, PK zip with xl/workbook.xml, HTML markers, a delimited-text check): a few lines of code, matches what the file really is.
 
-Chosen: sniff the bytes. A PDF link that returns HTML is logged and skipped, never stored, so later stages never try to parse a login page as a register. The URL extension is still used as the expectation to compare against.
-
-Status: PROPOSED, owner to confirm
+Chosen: sniff the bytes. A PDF link that returns HTML is logged and skipped, never stored, so later stages never try to parse a login page as a register. HTML is recognised loosely (any of `<!doctype html`, `<html`, `<head`, `<body`, `<a `, `<div`, `<table`, `<p>`, `<script`, `<title` or `<!--` in the first 2048 bytes, any case), because error pages often have no doctype. Text is accepted as CSV only if the first few non-empty lines split into the same number (at least 2) of fields on one of `,` `;` tab or `|`, so a plain-text soft-404 or JSON is rejected. A UTF-8 character cut off at byte 2048 is ignored, and text that is not UTF-8 is accepted as cp1252 or latin-1 (government exports often are) if it has no NUL or control bytes. Known limit: a CSV with a title row above a differently shaped header is skipped. The URL extension is still used as the expectation to compare against.
 
 ### 4. Link discovery: stdlib HTML parser, same host, extension allowlist
 
@@ -44,9 +38,7 @@ Options considered:
 - BeautifulSoup or lxml: robust, but an extra dependency for one job (collect `<a href>`).
 - html.parser from the standard library: no dependency, handles quoting, resolves relative links with urljoin.
 
-Chosen: html.parser. A link counts only if it is an `<a href>`, http(s), on the same host (exact netloc match) as the index page, and its path ends in .pdf, .xlsx or .csv. Nothing else is followed and there is no recursion into sub-pages. Links with no extension (for example `/DocumentCenter/View/123`) are missed. Other hosts are handled by decision 12.
-
-Status: PROPOSED, owner to confirm
+Chosen: html.parser. Links resolve against the index page's final URL after redirects, or against its first `<base href>` if it has one, and the final host counts as allowed alongside the source host. A link that cannot be parsed (for example `http://[bad/a.pdf`) is logged and skipped. A link counts only if it is an `<a href>`, http(s), on an allowed host (exact netloc match), and its path ends in .pdf, .xlsx or .csv. Nothing else is followed and there is no recursion into sub-pages. Links with no extension (for example `/DocumentCenter/View/123`) are missed. Other hosts are handled by decision 12.
 
 ### 5. Index pages are fetched every run and not stored
 
@@ -55,9 +47,7 @@ Options considered:
 - Send If-None-Match to the index page too: saves bytes, but dynamic pages often ignore validators or change their ETag on every request, so the saving is unreliable.
 - Fetch the index in full each run, store only data files: one cheap request per source, link discovery always sees the current page.
 
-Chosen: fetch in full, do not store. Data files are revalidated with their own ETag / Last-Modified. The manifest then holds data files only.
-
-Status: PROPOSED, owner to confirm
+Chosen: fetch in full, do not store (after following redirects, see decision 15). Data files are revalidated with their own ETag / Last-Modified. The manifest then holds data files only.
 
 ### 6. robots.txt handling
 
@@ -66,9 +56,7 @@ Options considered:
 - urllib.robotparser with its own fetch (`read()`): standard library, but it treats 401/403 as disallow-all and does not use our User-Agent or rate limit.
 - urllib.robotparser for parsing, our own fetch: our headers, our delay, our rule for error codes.
 
-Chosen: our own fetch, robotparser for the rules. 200 parses the rules, 4xx means no robots.txt so everything is allowed (RFC 9309), 5xx or a network error means disallow everything for this run. Rules are cached per scheme and host for the run. Redirects are followed by hand so every hop is checked. Decision 13 covers redirects on robots.txt itself.
-
-Status: PROPOSED, owner to confirm
+Chosen: our own fetch, robotparser for the rules. 200 parses the rules, 4xx other than 429 means no robots.txt so everything is allowed (RFC 9309). The fetch is retried like any other request (decision 8), and 429 is treated like 5xx. If it is still unreadable after the retries (429, 5xx, a network error or a redirect loop), the host is not crawled for this run. Those URLs are counted as `robots_unreadable` in the summary and logged as "robots.txt unreadable", separate from `skipped` ("disallowed by robots.txt"), so an outage is not mistaken for a site that said no. Rules are cached per scheme and host for the run. Redirects are followed by hand so every hop is checked. Decision 13 covers redirects on robots.txt itself.
 
 ### 7. Rate limit: sequential, at least 2 seconds between requests to one host
 
@@ -79,8 +67,6 @@ Options considered:
 
 Chosen: sequential with a fixed per-host delay (default 2.0 s). The delay, the clock and the sleep function are constructor arguments so tests run in milliseconds. Robots.txt requests and each retry count as requests. At this volume (tens of files a month) speed is not a problem.
 
-Status: PROPOSED, owner to confirm
-
 ### 8. Retry policy: tenacity, 3 tries, exponential backoff
 
 Options considered:
@@ -89,8 +75,6 @@ Options considered:
 - More tries with longer waits: better odds on a flaky server, worse manners.
 
 Chosen: tenacity, max 3 tries, retry on 429, 5xx and transport errors (timeouts, connection resets), wait 2 s then 4 s. A 404 or 403 fails at once. After the last try the URL counts as failed and the crawl continues with the next one. Retry-After is handled as in decision 14.
-
-Status: PROPOSED, owner to confirm
 
 ### 9. Raw files are content-addressed and never rewritten
 
@@ -101,8 +85,6 @@ Options considered:
 
 Chosen: the hash path. Files are written to a .part file and renamed, so a crash never leaves a half-written file under a final name. The extension comes from the detected type.
 
-Status: PROPOSED, owner to confirm
-
 ### 10. One nullable status column per later stage
 
 Options considered:
@@ -111,8 +93,6 @@ Options considered:
 - Add columns in each later PR: smaller PR 1, but schema migrations for a table that already holds data.
 
 Chosen: the columns now, all NULL. Each later PR only writes its own column. The values (for example `done`, `failed`, `skipped`) are decided by those PRs.
-
-Status: PROPOSED, owner to confirm
 
 ### 11. Refuse to run without CONTACT_EMAIL; read .env by hand
 
@@ -123,8 +103,6 @@ Options considered:
 
 Chosen: the last one. Real environment variables take precedence over .env.
 
-Status: PROPOSED, owner to confirm
-
 ### 12. Cross-host file links need an explicit allowlist (`file_hosts` in sources.csv)
 
 Options considered:
@@ -132,9 +110,7 @@ Options considered:
 - Same host only, silently: safe, but a source that serves its PDFs from another host yields zero files and nothing says why.
 - Same host plus an optional per-source `file_hosts` list (semicolon-separated), with every other file-looking link logged and counted: safe by default, and the owner opts in per source.
 
-Chosen: the third. Links to PDF/XLSX/CSV files on a host that is not allowed are logged at INFO with the host and counted as `offhost_links` in the summary. Allowed hosts go through the same robots.txt check and per-host delay as any other host. The cost is a manual step per source.
-
-Status: PROPOSED, owner to confirm
+Chosen: the third. The host of the index page's final URL after redirects is allowed too. Links to PDF/XLSX/CSV files on a host that is not allowed are logged at INFO with the host and counted as `offhost_links` in the summary. Allowed hosts go through the same robots.txt check and per-host delay as any other host. The cost is a manual step per source.
 
 ### 13. robots.txt redirects: follow up to 5 hops, then disallow
 
@@ -145,197 +121,213 @@ Options considered:
 
 Chosen: the third. Failing closed on a loop costs one skipped site, and failing open could crawl something the owner asked us not to.
 
-Status: PROPOSED, owner to confirm
-
-### 14. Retry-After on 429 and 503: honour whole seconds, cap at 60
+### 14. Retry-After on 429 and 503: honour whole seconds up to 60, give up beyond that
 
 Options considered:
 - Ignore it: simplest, but retrying sooner than the server asked is rude.
 - Honour it fully, including HTTP-dates: correct, but a server can stall the crawl for hours.
-- Honour a number of seconds, wait the longer of that and our own backoff, cap at 60 s. The HTTP-date form is ignored and falls back to backoff.
+- Honour a number of seconds, wait the longer of that and our own backoff, and give up on the URL if the server asks for more than 60 s. The HTTP-date form and anything that is not plain ASCII digits is ignored and falls back to backoff.
 
-Chosen: the third. After 3 tries the URL is marked failed and the next crawl run tries again.
+Chosen: the third. Retrying earlier than the server asked would be rude, and waiting longer than 60 s stalls the whole sequential crawl, so a larger value fails that URL at once (counted as `failed`, logged with the number of seconds requested) and the next run tries again. Otherwise, after 3 tries the URL is marked failed and the next crawl run tries again.
 
-Status: PROPOSED, owner to confirm
+### 15. Redirects on files: follow up to 3 hops by hand
+
+Options considered:
+- Let httpx follow redirects: short, but hops skip robots.txt and the per-host delay.
+- Do not follow: simple, but http to https and moved files are common, and every one would fail.
+- Follow by hand, max 3 hops, each hop checked against robots.txt and rate limited.
+
+Chosen: the third. The manifest is keyed on the URL that was linked, not the final URL, so the same link maps to the same rows across runs and its ETag / Last-Modified are found again. For an index page the final URL is used as the base for its links (decision 4). Known limitation: redirect targets are checked against robots.txt only, not against `file_hosts`, so a redirect can lead the crawler to a host nobody listed.
+
+### 16. One bad URL never stops the run; only `failed` sets the exit code
+
+Options considered:
+- Stop at the first error: simple, but one malformed link would hide every file after it.
+- Catch only the errors we expect: precise, but an unexpected input (a bad Location header, a disk error) still ends the run.
+- Wrap each URL in a broad try/except, log it with the traceback and count it as `failed`.
+
+Chosen: the third. Unparsable links are skipped at extraction. The exit code is 1 only if `failed` is above 0. URLs skipped or not crawled because of robots.txt (`skipped`, `robots_unreadable`) and off-host links (`offhost_links`) exit 0, because they are decisions or settings to review, not crawler errors. The cost is that a robots.txt outage exits 0, so the summary line is the place to look.
+
+### 17. Link scope: .pdf, .xlsx and .csv only
+
+Options considered:
+- Follow every link on the index page: catches everything, but also pages, images and logins.
+- Allowlist of data extensions: predictable, misses data served another way.
+- Also follow .xls, .xlsm and links with no extension (for example `/DocumentCenter/View/123`) by checking the response.
+
+Chosen: the second for now: `.pdf`, `.xlsx` and `.csv`. `.xls`, `.xlsm` and extensionless links are not followed yet. The extensionless case needs a rule for which links are worth fetching, so it waits for a real source that needs it.
+
+### 18. Timeouts, and no download size cap yet
+
+Options considered:
+- No timeout: a hung server blocks the run forever.
+- One short timeout: protects the run, but large files on slow government servers would fail.
+- httpx timeout of 30 s (read, write and pool) with a 10 s connect timeout, plus the retry policy of decision 8.
+
+Chosen: the third. There is no cap on download size yet: the whole body is read into memory and hashed. At this volume that is fine, but a very large file could use a lot of memory. A size cap (check Content-Length, stream and stop) is a candidate for a later PR.
+
+### 19. Unchanged bytes: a 200 with bytes already in the manifest for that URL
+
+Options considered:
+- Insert a row anyway: records every fetch, but breaks the (url, sha256) key (decision 2).
+- Count it as unchanged and write nothing.
+- Count it as unchanged and update the stored validators and a `last_seen_at` column.
+
+Chosen: the second. A 200 whose bytes are already stored for that URL counts as `unchanged`. The stored ETag / Last-Modified are not updated, so a server that changes its ETag without changing the bytes gets a full download each run. Known limitation: if a URL goes back to an older version, we do not record that it is the current one, because the newest row by `fetched_at` stays the newest. A `last_seen_at` column is the candidate fix.
 
 ## PR 2: text PDF extraction
 
-### 15. Read lines of text, not pdfplumber tables
+### 20. Layout profiles from word positions, with the line parser as a fallback
 
 Options considered:
-- pdfplumber `extract_tables()`: gives clean cells when the PDF draws ruling lines. Many registers are plain text with no ruling lines, and there it returns nothing or merges columns (not yet checked against real files), and a wrapped vendor becomes a row with empty cells that still needs special handling.
-- Word positions (`extract_words()`) with column boundaries per agency: precise, but every agency needs its own boundaries and a layout change breaks it quietly.
-- `extract_text()` then line rules: a payment line starts with a date and ends with an amount, the check number and vendor are in between. Works on any left-to-right layout with those three parts, and each rule is one regex.
+- pdfplumber `extract_tables()`: clean cells when the PDF draws ruling lines, but the real registers are plain text with no ruling lines, so it finds nothing or merges columns.
+- Line rules for every file (the first version of this PR: a payment line starts with a date, ends with an amount): easy to debug, but on the 17 real PDFs it read 0 rows and rejected 14,879 lines, because real layouts do not start with a date (Cass County starts with the vendor, Potter with the check number).
+- Words with positions (`extract_words()`), a small `Layout` profile per known register family (header signature, how each column starts, which lines are totals), and the old line parser kept as a `generic` fallback.
 
-Chosen: line rules. They are easy to explain and to debug (print the line, see why it was rejected). The cost is that layouts the rules do not describe fail. Examples: amount in the middle of the line, check number before the date. Those lines become rejects, not wrong rows (decision 20).
+Chosen: the third. Each page is read as words grouped into lines. A profile locates its columns from the header row of that page (decision 29), so a page whose columns sit a few points to the side still works. Where the header does not line up with the data (the Cass date, check and amount columns drift by up to 20 points between pages), those three fields are read from the end of the line by shape instead: date, then check number, then amount. A line that does not fit its profile becomes a reject with a reason, not a guessed row. The generic fallback is used only when no header matches. It keeps the old rule (a line starts with a date, the amount is the money token) with one change: a line with more than one money token is rejected as "ambiguous amount", because without columns we cannot tell `1,200.00 Rate 4.50` from an amount followed by a rate. The cost is one profile per register family, written when a new family shows up.
 
-Status: PROPOSED, owner to confirm
-
-### 16. How wrapped vendor names are joined
+### 21. How wrapped vendor names are joined (generic layout only)
 
 Options considered:
-- Use the y-gap between lines: tells wraps from new rows without text rules, but needs word coordinates and a gap threshold per layout.
-- Treat every line without a date as a wrap: no extra rules, but titles, footers and stray text would be glued onto vendors.
-- A line with no date and no amount, directly after a row on the same page, is a wrap, up to 2 lines per row. Header words, "Page x of y", "Run date" and total lines are recognised first and end the chain.
+- Use the y-gap between lines: tells wraps from new rows without text rules, but needs a gap threshold per layout.
+- Treat every line without a date as a wrap: no extra rules, but titles, footers and stray text would be glued onto vendors (`ACME CO POTTER COUNTY CHECK REGISTER September 2020`).
+- A line with no date and no money, directly after a row on the same page, is a wrap, up to 2 lines per row, unless it looks like a title, header, footer or contains a date.
 
-Chosen: the third. Text is appended to the previous row's vendor with one space, and the row records how many lines were joined (`wrap_lines`, 0 to 2) so wrapped rows can be audited later. A third and later line after the same row is not appended. It goes to `rows_rejected` as "unattached text after row", because a block like "FUND 101 / GENERAL FUND / OPERATING ACCOUNT" is more likely a heading than a vendor that wraps three times. The cost is that a real 3-line vendor name is cut and its tail is rejected (visible, not silent). The cap of 2 is a guess to revisit on real files. A rejected row also ends the chain, so its wrap cannot land on the row before it. A line with an amount but no date is a reject. A wrap that crosses a page break is not joined. Text before the first row of a page (titles) is ignored without a record, since it is not a payment. Known gap: the first 2 lines of a heading block that follows a row are still glued on, so check `wrap_lines = 2` rows first when auditing.
+Chosen: the third, in the generic layout only. The profile layouts have no wraps: Cass County cuts vendor names at 23 characters (flagged `vendor_truncated`, decision 29) and Potter prints one line per record. Text is appended to the previous row's vendor with one space, and the row records how many lines were joined (`wrap_lines`, 0 to 2) so wrapped rows can be audited. A third and later line after the same row goes to `rows_rejected` as "unattached text after row", because a block like "FUND 101 / GENERAL FUND / OPERATING ACCOUNT" is more likely a heading than a vendor that wraps three times. A title line (`... CHECK REGISTER`, `... REPORT 2020`, a month and year) or a line holding a date ends the chain and is ignored. Header words, "Page x of y", "Run date" and total lines end it too. A rejected row also ends the chain, a line with an amount but no date is a reject, and a wrap that crosses a page break is not joined. The cap of 2 is a guess to revisit on a real generic file. Known gap: a heading that is not a title and does not match the patterns can still be glued on, so check `wrap_lines = 2` rows first when auditing.
 
-Status: CONFIRMED by owner (cap 2)
-
-### 17. Amounts are Decimal, never float
+### 22. Amounts are Decimal, never float
 
 Options considered:
 - float: shortest to write, but 0.1 + 0.2 != 0.3, and sums of thousands of payments drift. PR 3 compares our row sum to the printed total to the cent.
 - Integer cents: exact and fast, but every display and every SQL query has to convert, and mistakes are silent.
 - Decimal in Python, DECIMAL(18,2) in DuckDB: exact, reads as money, and the schema rejects floats outright.
 
-Chosen: Decimal. The model refuses a float amount, and amounts are parsed from the printed text, never through a float. Voids are negative values.
+Chosen: Decimal. The model refuses a float amount or one outside DECIMAL(18,2), and amounts are parsed from the printed text, never through a float. A credit written `(x)`, `x-`, `-x` or `$(x)` is negative. Money forms are in decision 34 and voided checks in decision 35.
 
-Status: PROPOSED, owner to confirm
-
-### 18. row_id: hash of agency, check number, date and amount
+### 23. row_id: hash of agency, check number, date, amount and vendor
 
 Options considered:
 - Row number or UUID: unique, but a new version of the same register gives every row a new id, so overlapping files would double count.
 - Hash of the whole line: stable, but a changed column width or spelling in a re-issued file changes the id.
-- sha256 of agency_id, check_number, payment_date (ISO) and amount (fixed 2 decimals), joined with "|". Vendor name and page are left out on purpose, since they change when a register is re-run or re-laid out.
+- sha256 of agency_id, check_number, payment_date (ISO), amount (fixed 2 decimals) and the normalised vendor name, joined with "|". Normalised means upper case, letters and digits only, single spaces, so `Acme Co.` and `ACME CO` give the same id. Page, description and the exact line are left out.
 
-Chosen: the third. Year-to-date registers (Dallas County) repeat old rows in each new file, and this key gives those rows the same id, so they are staged once.
+Chosen: the third. The first version left the vendor out and two different vendors paid the same amount on the same date with no check number (two ACH payments, or two wires) collapsed into one row when they came from different files. Year-to-date registers (Dallas County) repeat old rows in each new file, and this key gives those rows the same id, so they are staged once.
 
-Known weakness: two genuine payments with the same agency, check number, date and amount collide. It matters when the check number is empty (ACH, wires), for example two identical $100 ACH payments to different vendors on one day.
+Known weakness: two genuine payments with the same agency, check number, date, amount and vendor collide. Cass County does this on purpose (the same vendor, check, date and amount on several fund-split lines, for example five `A-JIMS CO ... 33.27` lines). When the same key shows up again inside one file, the second row gets the key plus its occurrence number ("|2"), so all are kept. The first occurrence has the plain key, so a later YTD file that repeats the same rows in the same order gives the same ids. What it does not cover: the same pair split across two files (the second file looks like a repeat of the first), a register that prints the same row twice by mistake (it is kept as a second payment), and reordered or corrected files where occurrence numbers shift. A vendor spelled differently in two files (a truncated name in one) gives two ids; PR 5 can merge them after vendor standardisation. In the real Cass files 37 payments appear in two monthly files and are staged once.
 
-What the code does about it: when the same key shows up again inside one file, the second row gets the key plus its occurrence number ("|2"), so both are kept. The first occurrence has the plain key, so a later YTD file that repeats the same rows in the same order gives the same ids. What it does not cover: the same pair split across two files (the second file looks like a repeat of the first), a register that prints the same row twice by mistake (it is kept as a second payment), and reordered or corrected files where occurrence numbers shift. Adding the vendor to the key would fix some of these but make ids depend on spelling. PR 5 can revisit it after vendor standardisation, with real collisions to look at.
-
-Status: PROPOSED, owner to confirm
-
-### 19. Staging tables: `rows_extracted`, `rows_rejected`, `file_extracts`
+### 24. Staging tables: `rows_extracted`, `rows_rejected`, `file_extracts`, `row_sources`
 
 Options considered:
 - One table per method: no key conflicts, but every consumer has to union them.
-- One table with the row_id as key: simplest, but PR 3's OCR and LLM output could not sit next to the text output for comparison in PR 4.
-- One table keyed by (row_id, extract_method), plus a rejects table and a small per-file table.
+- One table with the row_id as key and INSERT OR REPLACE (the first version): a payment two overlapping files both contain is stored once, but `source_sha256` points at the file extracted last, and re-running one file with `--force` deleted the rows of that file, including rows another file also contained. That loses data for good.
+- One table keyed by (row_id, extract_method), plus a link table `row_sources(row_id, extract_method, source_sha256)` that lists every file containing a row.
 
-Chosen: the third, in the same DuckDB file as the manifest. Re-running a file deletes that file's rows for that method, then inserts, in one transaction, so a crash leaves the old rows in place. Inserts use INSERT OR REPLACE because of the key: a payment that two overlapping files both contain is stored once and `source_sha256` points at the file extracted last. `file_rows` (added in PR 3, see decision 30) keeps the per-file list. Side effect: after a parser change, re-run every file of that agency with `--force`, not one. `rows_rejected` has no key (a line can be rejected twice for two reasons in future methods) and keeps the raw line and the reason. `rows_extracted` also has `wrap_lines` (decision 16). `file_extracts` holds pages, scanned pages and the grand total the register printed, which PR 3 uses to validate row sums. The manifest's `extract_status` is `done`, `partial` (at least one scanned page was skipped) or `failed` (the PDF could not be opened).
+Chosen: the third, in the same DuckDB file as the manifest. Re-running a file deletes only that file's links, then deletes a row only when no link remains, then inserts, in one transaction together with the file's status (decision 25), so a crash leaves the old rows and status in place. A payment already staged by another file is kept as it is and only gets a new link. `rows_extracted.source_sha256` is therefore "a file that contains this row" (the first one that staged it, or the lowest sha256 of the remaining files after a replace) and so are its `page` and `description`; use `row_sources` for the full list. `rows_rejected` has no key (a line can be rejected twice for two reasons in future methods) and keeps the raw line and the reason. `rows_extracted` also has `wrap_lines` (decision 21) and optional `account_number`, `account_name`, `fund`, `department`, `invoice_number` and `flags` (comma-separated: `vendor_truncated`, `misplaced_comma`, `fiduciary_star`). `file_extracts` holds pages, scanned pages, the printed total, the `layout` used, a hash of the normalised text and, for duplicates, `duplicate_of`. The columns were added by additive migrations, and a database from the first version of this PR gets `row_sources` backfilled from `rows_extracted`. The manifest's `files.extract_status` and `files.extract_reason` hold the outcome per file (decision 32).
 
-Status: PROPOSED, owner to confirm
-
-### 20. Never guess: unparseable lines are rejects; scanned pages are skipped
+### 25. Never guess: unparseable lines are rejects, scanned pages are skipped, no silent success
 
 Options considered:
 - Drop lines that do not parse: clean output, but the loss is invisible.
-- Best-effort fix (swap day and month, infer an amount): more rows, but wrong rows look the same as right ones.
-- Record the raw line with a reason and move on. A page with fewer than 20 characters is counted as scanned and skipped, left for OCR in PR 3.
+- Best-effort fix (swap day and month, infer an amount, take the last money token): more rows, but wrong rows look the same as right ones. The first version did this with the amount and read `ACME SUPPLY 1,200.00 Rate 4.50` as amount 4.50.
+- Record the raw line with a reason and move on, and judge the whole file afterwards (decision 32) instead of marking every file done.
 
-Chosen: the third. A date that is not a real calendar date, a dated line with no amount, and an amount with no date each give a reject. Subtotal lines are skipped on purpose and the grand total is kept per file. A total line must contain an amount, so a wrapped vendor like "TOTAL WINE" is not mistaken for one.
+Chosen: the third. A date that is not a real calendar date, a dated line with no amount, an amount with no date, a line with several amounts and nothing to tell them apart, and an amount outside DECIMAL(18,2) each give a reject. A page with fewer than 20 characters is counted as scanned and skipped, left for OCR in PR 3. Subtotal lines are skipped on purpose and the printed total is kept per file, strongest kind first (decision 33). The first version marked all 17 real files `done` with 0 rows and 14,879 rejects; a file is now `done` only when the quality gate says so.
 
-Status: PROPOSED, owner to confirm
-
-### 21. Date forms accepted at the start of a line
+### 26. Date forms accepted
 
 Options considered:
 - Only numeric dates (MM/DD/YYYY, YYYY-MM-DD): simplest, but some registers print "Jan 5, 2024".
 - Any date a library can guess (dateutil): covers everything, and guesses day/month order silently.
 - A fixed list of forms, each a regex plus a strptime format: 01/05/2024, 1/5/24, 2024-01-05, 01-05-2024, 5-Jan-2024, Jan 5, 2024, January 5, 2024.
 
-Chosen: the fixed list. Numeric dates are read month first (US registers). A month-name date spans several tokens, so the rest of the line is cut after the matched text, not after one token. A line that matches a form but is not a real date ("Feb 30, 2024") is a reject with the reason. Month-first order for 01-05-2024 is an assumption: a register that prints day first would parse wrongly when the day is 12 or less, and nothing flags it.
+Chosen: the fixed list, used at the start of a line by the generic layout and in the date column by profiles. Numeric dates are read month first (US registers). A month-name date spans several tokens, so the rest of the line is cut after the matched text, not after one token. A line that matches a form but is not a real date ("Feb 30, 2024") is a reject with the reason. Month-first order for 01-05-2024 is an assumption: a register that prints day first would parse wrongly when the day is 12 or less, and nothing flags it.
 
-Status: PROPOSED, owner to confirm
-
-### 22. Check and payment ids
+### 27. Check and payment ids (generic layout)
 
 Options considered:
 - Digits only, 4 or more: misses ACH and wire ids and short check numbers.
 - Any first token after the date: takes the vendor's first word as an id when there is no id column.
 - 3+ digits, or 1-4 letters then an optional dash and 3+ digits (10234, ACH12345, EFT-0042, WT1001), only if at least one more token sits between it and the amount. The id is stored as a string exactly as printed.
 
-Chosen: the third. "3M COMPANY" is not an id (it does not fit the pattern), and a line with only one token between date and amount treats it as the vendor. If that vendor is only digits ("01/05/2024 10234 $5.00"), the row goes to `rows_rejected` with the reason "vendor looks like an id, no vendor name" instead of being staged, since a number is not a payee. Remaining ambiguity: a vendor whose first word is 3+ digits or letters-plus-digits, on a register with no id column ("123 MAIN ST PROPERTIES", "A100 SERVICES"), is read as check number plus vendor. The row is still staged, but `check_number` is wrong and so is its `row_id` input. It shows up as a check number that is unique per row where the rest of the file has blanks.
+Chosen: the third, in the generic layout. Profiles read the check number from its own column (Cass County: 3 or more digits, optional `V` for a voided check, decision 35). "3M COMPANY" is not an id (it does not fit the pattern), and a line with only one token between date and amount treats it as the vendor. If that vendor is only digits ("01/05/2024 10234 $5.00"), the row goes to `rows_rejected` with the reason "vendor looks like an id, no vendor name" instead of being staged, since a number is not a payee. Remaining ambiguity: a vendor whose first word is 3+ digits or letters-plus-digits, on a register with no id column ("123 MAIN ST PROPERTIES", "A100 SERVICES"), is read as check number plus vendor. The row is still staged, but `check_number` is wrong and so is its `row_id` input. It shows up as a check number that is unique per row where the rest of the file has blanks.
 
-Status: PROPOSED, owner to confirm
-
-### 23. CONTACT_EMAIL is required by crawl only
+### 28. CONTACT_EMAIL is required by crawl only (amends decision 11)
 
 Options considered:
 - Keep one `get_settings()` that always demands it: extract and later stages would fail for a reason that has nothing to do with them.
 - Move the check into the crawl command: a second place that reads settings.
 - A `require_email` argument on `get_settings()`, true by default, which extract sets to false.
 
-Chosen: the argument. Crawl behaves as before, and the email is only needed where it goes into a User-Agent.
+Chosen: the argument. Decision 11 (refuse to run without CONTACT_EMAIL) still holds for crawl, which behaves as before; the email is only needed where it goes into a User-Agent, so extract and later stages work without a `.env`.
 
-Status: PROPOSED, owner to confirm
-
-### 24. OCR output goes through the same line parser as the text method
+### 29. Layout profiles, detected per file from the header row
 
 Options considered:
-- A separate OCR parser tuned to tesseract's quirks (stray characters, swapped letters and digits): can fix more OCR errors, but two sets of rules drift apart, and PR 4 could not tell whether a method difference came from the text or from the rules.
-- Use tesseract's word boxes and rebuild columns from coordinates: closest to what a human sees, but a lot more code, and the text method does not use coordinates either.
-- Treat OCR as a text source: `pytesseract.image_to_string`, then `parse_page_text` with `extract_method="ocr"`.
+- Choose the layout by agency or file name: simple, but the Cass file named `05.2026 Raw Check Register.pdf` is really a Claims List, and an agency can change its software.
+- Try every layout and keep the one with the most rows: needs no signatures, but a wrong layout that reads many wrong rows wins.
+- A signature per layout: the set of header words that must all be on one line. The first page (of the first 5) with a matching header decides the layout of the whole file; an optional `layout` column in sources.csv forces one; no match means `generic`.
 
-Chosen: the third. The parser takes the method name as an argument, nothing else changes. A misread character (a "$" read as "S", a "5" as an "8") either breaks a rule and becomes a reject with the raw line, or passes as a wrong number and is caught only by the printed-total check in `validate.py`. That second case is the real risk, and it is why the total check exists. Tesseract runs with `--psm 6` (one block of text) because the default page layout mode can read columns one after another instead of line by line. Noise on a page can leave junk after the amount, which lands in `description`. The money, date and check number were still right in the synthetic tests, but a junk-filled description is expected on dirty scans.
+Chosen: the third. Profiles: `cass_claims_list` (header `VENDOR NAME PP ACCOUNT # ACCOUNT NAME ITEM/REASON DATE CHECK AMOUNT`: vendor, account number and name, description, date, check, amount; vendor cut at 23 characters by the source and flagged `vendor_truncated` when it is 23 long), `cass_raw_register` (header with `PO NO`, decision 30) and `potter_check_register` (`Wire/Check # | Date | Vendor | Amount | Description | Fund | Department | Invoice #`; a trailing `*` on the amount is the flag `fiduciary_star`; the `Total - Wire / Check #` lines and the fund summary page are skipped). Column positions come from the header row of each page, with offsets measured on the real files. Cass pages that start with continuation lines and no header row (a fund spilling over) reuse the previous page's columns. A Cass description that fills its column runs into the date (`TECHNOLOG04/14/2026`) and is split again. Unicode hyphens (U+2010, U+2011) are turned into `-` everywhere. A fund-split line (same vendor, check and date, another account) is its own row, as the register prints it. Limit: the offsets were measured on 17 files of two agencies; a new software version may need new ones, and the sum check (decision 32) will say so.
 
-Status: PROPOSED, owner to confirm
-
-### 25. OCR resolution: 300 dpi by default, configurable
+### 30. Cass County: the Claims List is the payment record, the Raw register is skipped (owner decision)
 
 Options considered:
-- 150 dpi: about a quarter of the pixels, faster and lighter on memory, but small print (registers are often 8 pt or less) loses detail.
-- 300 dpi: the usual OCR recommendation, one A4 page is about 26 MB as a raw RGB image, and the test page took under a second here.
-- 600 dpi: more detail for faint or tiny print, four times the memory and time of 300, and it rarely helps when the scan itself was made at 200 dpi.
+- Extract both: the Raw register has PO numbers and batch codes, but it prints the check id on a separate line after a group total (`CHK#`), so one payment is spread over several lines and the check id has to be joined back on.
+- Extract only the Raw register: it is the harder layout to read, and the owner treats the Claims List as the record of payments.
+- Extract the Claims List only. The Raw register is recognised by its header and the file gets status `skipped` with the reason "cass raw register: payments come from the Claims List (decision 30)". No row of it is parsed.
 
-Chosen: 300, as `--dpi` on `crp extract --method ocr`. Pages are rendered one at a time so memory stays flat. The dpi and OCR seconds of every page go to `ocr_pages`, so PR 4 can compare settings on the gold set instead of guessing. On the synthetic test page the text still read cleanly at 100 dpi and fell apart at 70, but that page uses a clean font at a fixed size, so it says little about real scans.
+Chosen: the third, on the owner's decision. The Claims List has one line per payment line with the check number, date and amount on it, and a printed grand total that the rows add up to the cent. Cost: PO numbers and batch codes are not captured. The Raw register can get its own profile later if they are needed.
 
-Status: PROPOSED, owner to confirm
-
-### 26. LLM input: the text layer when there is one, the page image when there is not
+### 31. Identical files are detected by a hash of their text
 
 Options considered:
-- Always send the page image: one code path, and the model sees layout and columns. Costs more input tokens per page, and the model has to read the numbers off pixels when exact text was available.
-- Always send the extracted text: cheapest, but a scanned page has none, and column layout can be lost in the text.
-- Text if the page has a text layer (same 20-character test as the text method), else a PNG of the page.
+- Compare file hashes: already done by the crawler, and useless here. The two `05.2026` Cass files differ in bytes but print the same text.
+- Compare row sets after extraction: finds duplicates, but only after both files were staged.
+- A sha256 of the normalised extracted text per file (words in reading order, lower case, spaces collapsed, hyphen look-alikes unified). When another extracted file (status done, suspect or partial) has the same hash, this file gets status `duplicate`, `duplicate_of` is the other file's sha256, and no rows are staged.
 
-Chosen: the third. Digits copied from a text layer are exact, and the model's job is to structure them. Scanned pages have to be images, and the image path is where an LLM can beat OCR, so it must exist. Images are rendered at 150 dpi (A4 is about 1750 px on the long side. Providers downscale large images, so more pixels may only cost upload time. Check the current vision docs for the limit before changing this). One call per page: a bad reply costs one page, and each call has its own token record in `llm_calls` (with `input_kind` text or image). A consequence for PR 4: LLM rows on text pages are only as independent of the text method as the text layer is.
+Chosen: the third. The first file processed stays the original, and a `duplicate` is never the original of anything, so `--force` on both files gives the same result. In the real data the claims-list file `05.2026 Check Claims List by Fund.pdf` came out as the duplicate of `05.2026 Raw Check Register.pdf`, because that one was fetched first; which one is called the duplicate does not matter. Two files that print the same payments with different text (a re-run with a new time stamp) are not caught here, they are caught by the row_id (decision 23).
 
-Status: PROPOSED, owner to confirm
-
-### 27. LLM output: forced tool call, then our own validation
+### 32. File quality gate and statuses
 
 Options considered:
-- Ask for JSON in the prompt and parse the reply: works most of the time, and fails with prose around the JSON, trailing commas or missing keys.
-- Tool use with `tool_choice` forcing one tool whose `input_schema` is the row schema: the reply arrives as a parsed object with the right keys. The API may offer a stricter schema mode, but it was not used because this PR could not be tried against the real API. Check the current docs when the first real run is done.
-- The same, plus checks of our own on every row.
+- `done` whenever the PDF opened (the first version): 17 files with 0 rows were `done`.
+- Fail the file on any reject: too strict, real registers have stray lines.
+- `done` only if there are rows, at most 10% of lines were rejected, and the rows add up to the printed total within 0.01 when the register prints one. Otherwise `suspect` with the reason stored, and rows are still staged.
 
-Chosen: the third. The schema steers the model but is not trusted. Each row must have string fields, an ISO date, an amount that is a plain 2-decimal string (so no float ever exists), and it must build a valid `ExtractedRow`. A row that fails goes to `rows_rejected` with the raw JSON and the reason. On a page that has a text layer, a row is also rejected if its amount, check number or any vendor word is not in the page text: this stops an invented row, and word-by-word matching is used because a wrapped vendor has the amount printed between its two lines. Amounts, check numbers and vendor words are matched as whole tokens after dropping `$` and thousands commas and ignoring case, so 500.00 is not found inside 1500.00 and ACME is not found in ACMEX. It is still a weak test (a wrong amount that happens to appear elsewhere on the page passes), and it cannot run on image pages. A reply with no tool call, or cut off at `max_tokens`, marks the page failed and the file `partial`, because losing rows silently is worse than a visible gap. Rate limits, dropped connections and 5xx are retried with exponential backoff, 3 attempts (tenacity). The SDK's own retries are turned off so the two do not multiply. Other errors (a bad key, a bad request) stop the file and mark it `failed`.
+Chosen: the third. Statuses (in `files.extract_status`, reason in `files.extract_reason`): `done`; `suspect` ("total mismatch: rows 1,234.00 vs printed 1,300.00", "reject ratio 20.0% (2 of 10 lines)", "void total mismatch ..."); `failed` (no rows, or an error such as a corrupt PDF or a database error, with the message); `partial` (pages with no text layer, for OCR in PR 3, takes precedence over suspect and the reason lists both); `skipped` (decision 30); `duplicate` (decision 31). The reject ratio does not count voided checks (decision 35). A file with no printed total can only be checked by the ratio. A wrong printed total gives a false `suspect`, which costs a look and no data. Each file is processed in its own try/except and its rows, links and status commit in one transaction, so one failure (including a database error such as an overflowing amount) marks that file `failed` and the run goes on. `--retry-failed` redoes only `failed` and `suspect` files (decision 36).
 
-Status: PROPOSED, owner to confirm
-
-### 28. Token prices come from .env, not from code
+### 33. Which printed total counts
 
 Options considered:
-- A price table in code: cost is computed anywhere, but prices change and the table is wrong the day after it is written, with no sign that it is stale.
-- Fetch prices from the provider at run time: always current, but there is no stable endpoint to rely on and it adds a network call to every run.
-- `LLM_PRICE_IN_PER_MTOK` and `LLM_PRICE_OUT_PER_MTOK` in `.env`, both blank in `.env.example`, to be filled from the provider's pricing page.
+- The last line that looks like a total (the first version): a later plain `Total 5.00` replaced a real Grand Total.
+- The largest amount: wrong for registers that print a subtotal bigger than a late correction.
+- Ranked lines. 3: `Grand Total`, `GRAND TOTAL AMOUNT`. 2: `TOTAL CHECK AMOUNT` (generic only), `TOTAL FOR CHECKS ...`. 1: a plain `Total x`. 0: subtotals, skipped. A line replaces the stored total only if its rank is equal or higher.
 
-Chosen: the third. `Settings` exposes them as Decimal or None. This PR stores only tokens, model and latency per call, never a cost, so a price change cannot rewrite history. PR 4 multiplies tokens by the current price when it reports cost, and says so when a price is blank.
+Chosen: the third. Cass per-fund `TOTAL CHECKS WRITTEN / TOTAL VOID CHECKS / TOTAL CHECK AMOUNT` blocks are subtotals; only the final `GRAND TOTAL AMOUNT` counts. Potter prints `TOTAL FOR CHECKS ... $2,695,664.72` on the summary page and `Grand Total $2,695,664.72` on the last page, and the `Total Payroll TransferS` line before it is a subtotal. Plain totals still count as rank 1 for the generic layout, so a generic file whose only total is a subtotal can be `suspect` wrongly.
 
-Status: PROPOSED, owner to confirm
-
-### 29. Validation flags, it never deletes or changes rows
+### 34. Money forms, including misplaced commas
 
 Options considered:
-- Delete or null out rows that fail: the staging tables look clean, but the reason a row vanished is gone, and a too-strict rule silently loses real payments.
-- Fix what can be fixed (zero out a bad date, swap digits): more usable rows, and wrong rows that look right.
-- Leave `rows_extracted` alone and write every check result to `validation_results` (scope file or row, sha256, row_id, method, check, passed, detail).
+- Regular grouping only (`1,036,491.92`): the first version. It rejected `GRAND TOTAL AMOUNT 1036,491.92` and `1339,861.02`, which the Cass report really prints for totals of a million or more, and gave `$(1,200.00)` the wrong reason.
+- Strip every comma and parse: accepts the misplaced form, but also `1,23.45`, which is not money.
+- Digits, then optional groups of a comma and exactly 3 digits (so `1036,491.92` fits, `1,23.45` does not), with `$`, parentheses and a leading or trailing `-` around it. An irregular comma gives the warning `misplaced_comma` (kept in `flags` for rows).
 
-Chosen: the third. Passed checks are stored too (detail "ok"), so PR 4 can compute pass rates per method and per check, and the table is replaced per method on every run. Row checks: amount not zero unless the vendor or description says void, date between 2000-01-01 and today (both configurable), check number matches the id pattern when present, vendor not empty and not only digits. "Amount parses" has no check of its own: the amount is a Decimal before it reaches the table, so it cannot fail there. File checks: row sum against the printed total, share of check numbers out of order, and repeated payment keys. The brief asked for duplicate `row_id`s within a method, but `(row_id, extract_method)` is the table's primary key, so those cannot exist. The check instead looks at what the ids are built from: rows that share check number, date and amount in one file. Those are either a register that prints a row twice or two real identical payments (decision 18), and a person has to decide which. Which one it is cannot be told from the data, so the check flags and does not say.
+Chosen: the third. A value of 10^16 or more cannot be stored in DECIMAL(18,2); it is rejected in the parser with "amount out of range for DECIMAL(18,2)" and the model refuses it too, so a single bad line cannot raise a database error and abort a run. A comma at a wrong place still means we trust the digits as printed: `1036,491.92` is read as 1,036,491.92, and the printed total matching the row sum confirms it on the real files.
 
-Status: PROPOSED, owner to confirm
-
-### 30. How the printed-total check works and how strict it is
+### 35. Void handling
 
 Options considered:
-- Exact match only: any difference is a flag. Amounts are exact cents, so a rounding allowance is not needed for correctness, but a register that rounds its total would always flag.
-- A percentage tolerance: forgives small misreads, which are the errors this check is there to find. A misread digit is a small percentage of a big total.
-- An absolute tolerance in dollars, default 0.00, set with `--tolerance`.
+- Stage voided checks as negative rows: the sum of rows then is written minus 2 x voided, and the register's own net total no longer matches.
+- Stage them as ordinary positive rows: they are not payments, and the net total would not match either.
+- Leave them out of `rows_extracted`, keep each in `rows_rejected` with the reason "voided check (V suffix)", and check their sum against the printed voided total.
 
-Chosen: the third. The difference is written into `detail` (sum, printed total, difference, row count). The check runs only when the method read every page of the file (`pages_extracted` equals `pages`): a text run that skipped a scanned page, or an OCR run on only the scanned pages, would otherwise always "fail" for a reason that is not an error. Those files are counted in the summary as not compared. Year-to-date registers: `rows_extracted` keeps a payment once, so `source_sha256` points at the newest file that held it. Checking the older file against that column would flag it every time. The table `file_rows` (source_sha256, row_id, extract_method, page, seq) records every file a row appeared in, written by all three methods in the same transaction as `rows_extracted`. The total check and the out-of-order check read a file's rows from `file_rows`. Row checks still run on `rows_extracted`, once per payment. A database staged before this change has an empty `file_rows`, so re-run extract with `--force` there. The out-of-order check works the same way, as a share and not a count: it needs at least 5 numeric check numbers, and flags when more than 20% of the steps go down. Registers sorted by vendor or fund will flag, which is true to the data, and the limit is a starting guess to tune on real files.
+Chosen: the third. In the Cass Claims List a voided check keeps its line, with a `V` after the check number (`164369V`). `TOTAL CHECKS WRITTEN` counts it and `TOTAL CHECKS VOIDED` takes it out again, and `GRAND TOTAL AMOUNT` is written minus voided, which equals the sum of the non-void lines to the cent on all 8 real files (this was the shortfall of 1.2 to 6% in the July and August files: the first version did not know the `V`). The gate (decision 32) checks both sums: rows against the grand total, and void lines against `TOTAL CHECKS VOIDED`. Void lines are not counted in the reject ratio. Credits and returns (`11.69-`, `RET'D A PLANNER`) are real negative payments and stay rows. A register that prints a void as a negative line (generic layout) keeps it as a negative row, as in the first version.
 
-Status: PROPOSED, owner to confirm
+### 36. `--force` and `--retry-failed`
+
+Options considered:
+- Only `--force`: after fixing one failed PDF or a parser, the only way to redo it is to redo every file.
+- `--retry-failed` as a per-URL flag: precise, but needs the URL typed in.
+- `--force` redoes every file, `--retry-failed` redoes only files whose status is `failed` or `suspect`, and giving both is an error.
+
+Chosen: the third. `done`, `partial`, `skipped` and `duplicate` files are left alone by `--retry-failed`. A file redone with either flag swaps its own rows and links only (decision 24), so redoing one file never removes a payment that another file also contains. `--agency` combines with both.

@@ -28,9 +28,6 @@ CREATE TABLE IF NOT EXISTS files (
 """
 
 
-STATUS_COLUMNS = ("extract_status", "ocr_status", "llm_status")
-
-
 @dataclass
 class FileRow:
     url: str
@@ -45,6 +42,8 @@ class Manifest:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self.con = duckdb.connect(str(db_path))
         self.con.execute(SCHEMA)
+        # Added in PR 2: why extract_status is what it is (suspect, skipped, failed, duplicate).
+        self.con.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS extract_reason VARCHAR")
 
     def has(self, url: str, sha256: str) -> bool:
         row = self.con.execute(
@@ -88,35 +87,35 @@ class Manifest:
         return True
 
     def files_to_extract(
-        self, agency_id: str | None, force: bool, status_column: str = "extract_status"
+        self, agency_id: str | None, force: bool, retry_failed: bool = False
     ) -> list[FileRow]:
-        """PDFs whose status column is still empty (all PDFs with force), oldest first.
+        """PDFs not yet extracted, oldest first.
 
-        status_column is extract_status, ocr_status or llm_status, one per method.
+        force: all PDFs. retry_failed: only those whose status is failed or suspect.
         """
-        assert status_column in STATUS_COLUMNS
         sql = (
             "SELECT url, agency_id, sha256, raw_path FROM files WHERE content_type_detected = 'pdf'"
         )
         params: list[str] = []
-        if not force:
-            sql += f" AND {status_column} IS NULL"
+        if force:
+            pass
+        elif retry_failed:
+            sql += " AND extract_status IN ('failed', 'suspect')"
+        else:
+            sql += " AND extract_status IS NULL"
         if agency_id:
             sql += " AND agency_id = ?"
             params.append(agency_id)
         rows = self.con.execute(sql + " ORDER BY fetched_at", params).fetchall()
         return [FileRow(*r) for r in rows]
 
-    def set_status(
-        self, url: str, sha256: str, status: str, column: str = "extract_status"
+    def set_extract_status(
+        self, url: str, sha256: str, status: str, reason: str | None = None
     ) -> None:
-        assert column in STATUS_COLUMNS
         self.con.execute(
-            f"UPDATE files SET {column} = ? WHERE url = ? AND sha256 = ?", [status, url, sha256]
+            "UPDATE files SET extract_status = ?, extract_reason = ? WHERE url = ? AND sha256 = ?",
+            [status, reason, url, sha256],
         )
-
-    def set_extract_status(self, url: str, sha256: str, status: str) -> None:
-        self.set_status(url, sha256, status, "extract_status")
 
     def close(self) -> None:
         self.con.close()
