@@ -79,10 +79,18 @@ class Settings:
 
 PROVIDERS = ("anthropic", "ollama", "openai")
 DEFAULT_BASE_URL = {
-    "ollama": "http://localhost:11434",
+    "ollama": "",  # see default_base_url(): CRP_OLLAMA_URL or localhost
     "openai": "https://api.openai.com/v1",
     "anthropic": "",
 }
+
+
+def default_base_url(provider: str) -> str:
+    """The server address when LLM_BASE_URL is blank. CRP_OLLAMA_URL only ever moves ollama
+    (the Docker image sets it to the host, where ollama runs); other providers never see it."""
+    if provider == "ollama":
+        return os.environ.get("CRP_OLLAMA_URL", "").strip() or "http://localhost:11434"
+    return DEFAULT_BASE_URL[provider]
 
 
 def _price(name: str) -> Decimal | None:
@@ -162,7 +170,7 @@ def get_settings(require_email: bool = True) -> Settings:
         review_at=_score("REVIEW_AT", 80),
         llm_provider=provider,
         llm_model=os.environ.get("LLM_MODEL", "").strip(),
-        llm_base_url=os.environ.get("LLM_BASE_URL", "").strip() or DEFAULT_BASE_URL[provider],
+        llm_base_url=os.environ.get("LLM_BASE_URL", "").strip() or default_base_url(provider),
         llm_api_key=key,
         llm_vision=_flag("LLM_VISION", provider != "ollama"),
         llm_max_tokens=_number("LLM_MAX_TOKENS", 2048),

@@ -1,0 +1,40 @@
+# Usage:  docker compose run --rm crp extract --method text      (see README, "Run with Docker")
+# All state stays on the host: ./data (PDFs, state.duckdb, exports). The CLI runs in /app/work,
+# so the CWD-relative files (.env, sources.csv, data/, sql/ ...) are mounted there.
+x-crp: &crp
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # Linux hosts; Docker Desktop (Mac/Windows) has it
+  # Files written to ./data belong to this user. Linux: `export CRP_UID=$(id -u) CRP_GID=$(id -g)`
+  # (default 1000). Docker Desktop on a Mac maps ownership by itself.
+  user: "${CRP_UID:-1000}:${CRP_GID:-1000}"
+
+services:
+  crp:
+    <<: *crp
+    build:
+      context: .
+      target: runtime
+    image: check-register-pipeline:latest
+    working_dir: /app/work
+    # Ollama runs on the host, so inside the container its default address is the host's. Only
+    # the ollama provider reads CRP_OLLAMA_URL, and only when LLM_BASE_URL is blank (src/crp/config.py);
+    # LLM_PROVIDER and LLM_BASE_URL are left to the mounted .env.
+    environment:
+      CRP_OLLAMA_URL: ${CRP_OLLAMA_URL:-http://host.docker.internal:11434}
+    volumes:
+      - ./data:/app/work/data
+      - ./.env:/app/work/.env:ro
+      - ./sources.csv:/app/work/sources.csv
+      - ./agencies.csv:/app/work/agencies.csv
+      - ./payee_kinds.csv:/app/work/payee_kinds.csv
+      - ./sql:/app/work/sql
+
+  # docker compose run --rm test   (ruff + pytest, no network, nothing mounted)
+  test:
+    <<: *crp
+    build:
+      context: .
+      target: test
+    image: check-register-pipeline:test
+    working_dir: /app
+    profiles: ["test"]

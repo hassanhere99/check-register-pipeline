@@ -8,6 +8,50 @@ DuckDB can query on your machine. Loading the same tables into BigQuery is optio
 learning project: every design choice, with the options that were rejected, is in
 `docs/decisions.md`.
 
+## Run with Docker (recommended)
+
+The image has Python, `poppler-utils` (`pdftotext`, `pdftoppm`) and `tesseract-ocr` inside, so
+nothing but Docker has to be installed. State stays on your machine: the container reads and
+writes `./data` (PDFs, `state.duckdb`, exports) and reads `.env`, `sources.csv`, `agencies.csv`,
+`payee_kinds.csv` and `sql/` from the repository folder.
+
+```
+cp .env.example .env            # set CONTACT_EMAIL; do this first, compose mounts the file
+docker compose build
+docker compose run --rm crp crawl
+docker compose run --rm crp extract --method text
+docker compose run --rm crp validate
+docker compose run --rm crp finalize
+docker compose run --rm crp match
+docker compose run --rm crp export
+docker compose run --rm crp query sql/spend_by_vendor.sql
+docker compose run --rm crp --help          # any other command: gold, eval, load, ...
+docker compose run --rm test                # ruff + pytest inside the image, no network
+```
+
+- Intel Mac and Linux amd64 work as they are; the image is built for the architecture of the
+  machine that builds it (nothing is hardcoded).
+- **Ollama stays on the host.** Run it natively (`ollama serve`, `ollama pull llama3.2:3b`) and set
+  `LLM_MODEL=llama3.2:3b` in `.env`. Inside the container `localhost` is the container itself, so
+  with the ollama provider and no `LLM_BASE_URL` in `.env` the container uses
+  `http://host.docker.internal:11434` (Docker Desktop provides that name; compose adds it on
+  Linux). Set `LLM_BASE_URL` in `.env` for another address, or `CRP_OLLAMA_URL` (shell or `.env`)
+  to move only that default. `LLM_PROVIDER` is read from `.env` as usual; `anthropic` and
+  `openai` never use `CRP_OLLAMA_URL`.
+- File ownership: on Docker Desktop for Mac nothing to do. On Linux the container runs as user
+  1000 by default; run `export CRP_UID=$(id -u) CRP_GID=$(id -g)` first if yours differs, so
+  `./data` is not written by the wrong user.
+- `crp load` (BigQuery, optional) needs Application Default Credentials inside the container;
+  the simplest way is to run it natively (below).
+- After changing the code, `docker compose build` again.
+
+## Run natively (uv)
+
+System tools: `pdftotext` and `pdftoppm` from poppler, and `tesseract` for `--method ocr`.
+macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt install poppler-utils
+tesseract-ocr`. Without `pdftotext`, `crp gold draft` stops, and `crp gold check` exits with 2
+(printed totals not compared) unless you pass `--no-totals`.
+
 ## Quick start
 
 You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). Nothing below needs a cloud
@@ -130,7 +174,7 @@ uv run crp eval                                   # every method, data/gold/gold
 uv run crp eval --method text --method llm
 uv run crp eval --gold path/to/other_gold.csv
 uv run crp gold draft --file <sha or prefix> --page 3 --page 9
-uv run crp gold check
+uv run crp gold check                             # needs pdftotext; --no-totals to skip that
 ```
 
 `crp eval` compares each method with a hand-typed gold set, only on the pages that appear in it
