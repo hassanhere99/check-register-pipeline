@@ -193,3 +193,7 @@ Dockerfile  docker-compose.yml
 
 Every design choice, with the options that were rejected, is in
 [docs/decisions.md](docs/decisions.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
