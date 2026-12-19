@@ -39,8 +39,8 @@ with its line number and what to change.
    **Do not shorten a vendor**: Cass cuts vendors at 23 characters in the PDF itself, copy what
    is printed (`AMERICAN FIRE PROTECTIO`). If a register prints a longer name than the extractor
    keeps, the extractor's `vendor_truncated` rows are compared with the start of your name.
-   **One exception, letter-spaced names** (decisions 54 and 79): a run of 4 or more evenly spaced
-   single letters is typed as one word. The page shows `T C S D U`; type `TCSDU`, so the dataset
+   **One exception, letter-spaced names** (decisions 54 and 79): a run of 4 or more single letters
+   separated by spaces is typed as one word. The page shows `T C S D U`; type `TCSDU`, so the dataset
    holds the name as it would be searched. Three or fewer letters (`J K SMITH`, `A B C SUPPLY`)
    stay apart. `crp gold draft` already writes this one joined, because `pdftotext -layout`
    closes the gaps.

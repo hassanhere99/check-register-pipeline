@@ -735,7 +735,7 @@ The first eval (4 pages, 126 payments) scored vendor accuracy and strict recall 
 Options considered:
 - Change the extractor to keep the spaces: `vendor_name` matches the page, but the dataset then holds `T C S D U`, which a search for `TCSDU` does not find. It undoes decision 54 and changes the `row_id` of those 17 rows.
 - Keep the printed text in its own field: nothing is lost, but a new column has to go through staging, finalize and export, for one vendor so far.
-- Settle the gold rule: a run of 4 or more evenly spaced single letters is typed as one word.
+- Settle the gold rule: a run of 4 or more single letters separated by spaces, like `T C S D U`, is typed as one word. Three or fewer letters stay apart.
 
 Chosen: the third. The dataset should hold the name as it would be searched, and the extractor already does that.
 

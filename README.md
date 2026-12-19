@@ -171,6 +171,7 @@ Cass 02.2026 p18, Cass 07.2026 p8). The two runs differ only in how gold types o
 | `TCSDU`, one word (after the rule) | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
 
 The method set aside 4 void lines on these pages, the same number as the gold set.
+The eval output files are not committed (`data/eval` is gitignored). To reproduce the numbers, run extract on the same files, then `crp eval --method text`.
 
 Limits:
 
