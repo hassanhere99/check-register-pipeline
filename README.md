@@ -123,36 +123,63 @@ Per-stage detail, statuses and the export tables are in [docs/stages.md](docs/st
 - **OCR.** `crp extract --method ocr` renders pages and reads them with tesseract, for scanned
   files. None of the current files needs it.
 - **Evaluation.** `crp eval` scores each method against `data/gold/gold_rows.csv`. The gold set
-  is typed by hand: `crp gold draft` pre-fills pages, `crp gold check` validates the file. See
-  [docs/gold-and-eval.md](docs/gold-and-eval.md) and [data/gold/README.md](data/gold/README.md).
+  is read off the PDF pages: `crp gold draft` pre-fills them, `crp gold check` validates the file.
+  See [docs/gold-and-eval.md](docs/gold-and-eval.md) and [data/gold/README.md](data/gold/README.md).
 - **BigQuery.** `crp load --dry-run` prints the plan and sends nothing; `crp load` needs the
   `bigquery` extra and Application Default Credentials. See [docs/bigquery.md](docs/bigquery.md).
 
 ## Results on real data
 
-Run in Docker on 2026-12-12 with Potter County TX (1 file, September 2020) and Cass County TX
-(16 files, January to August 2026):
+Run on 2026-12-19 (pipeline with uv, tests in Docker) with Potter County TX (1 file, September
+2020) and Cass County TX (21 files, January to November 2026):
 
-- Extract (text): `files=17 failed=0 rows=6683 rejects=155 suspect=0 skipped=7 duplicate=1`. The
-  rows of every `done` file sum to its printed total.
-- Finalize: 6,646 payments, $11,565,710.80, all `verified`. 37 payments were printed in two
-  monthly files and are counted once.
-- Match: 633 names became 631 vendors; 8 pairs wait for review.
+- Extract (text): 22 files, of which 12 done, 9 skipped, 1 duplicate and 0 suspect or failed.
+  8,809 rows. The rows of every `done` file sum to its printed total.
+- Rejects: 162, all voided check lines; 0 lines failed to parse.
+- Finalize: 8,699 payments, $15,886,159.12, all `verified`. 110 payments were printed in two
+  files and are counted once.
+- Match: 716 names became 713 vendors; 17 pairs wait for review.
 - 552 tests pass in the Docker test image.
+- On January to August the run reproduces the earlier numbers exactly (6,683 rows, 155 rejects,
+  6,646 payments, $11,565,710.80).
 
 Total by `payee_kind`:
 
 | Agency | vendor | payroll | tax_benefit | government |
 | --- | ---: | ---: | ---: | ---: |
-| cass_tx | 3,640,703.51 | 4,040,322.19 | 748,631.86 | 440,388.52 |
+| cass_tx | 6,371,537.98 | 5,094,538.49 | 1,094,156.26 | 630,261.67 |
 | potter_tx | 976,037.08 | 1,189,466.20 | 507,876.11 | 22,285.33 |
 
 The match thresholds and payee-kind rules were set by reading these two agencies; they are not
-findings about others. A local `llama3.2:3b` run on one Potter page kept 10 rows and rejected 8.
+findings about others. In an earlier run (2026-12-12, not repeated), a local `llama3.2:3b` run on
+one Potter page kept 10 rows and rejected 8.
 
 Known source problems: `stlps_mo` (the single PDF URL now returns 404), `richland_sc` (the page
 moved, 404), `dallas_tx` (robots.txt timed out, so the host was skipped). The BigQuery load has
 been tested only against a fake client. Other limits are in [docs/stages.md](docs/stages.md).
+
+### Evaluation
+
+The text method against the gold set: 126 payments and 4 voids on 4 pages (Potter p3 and p4,
+Cass 02.2026 p18, Cass 07.2026 p8). The two runs differ only in how gold types one vendor, printed
+`T C S D U` and extracted as `TCSDU` (17 rows,
+[decision 79](docs/decisions.md#79-a-letter-spaced-name-is-one-word-in-the-gold-set-too)).
+
+| Gold types it as | recall | strict recall | precision | date | check number | amount | vendor name |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `T C S D U`, as printed (before the rule) | 100.0% | 86.5% | 100.0% | 100.0% | 100.0% | 100.0% | 86.5% |
+| `TCSDU`, one word (after the rule) | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
+
+The method set aside 4 void lines on these pages, the same number as the gold set.
+The eval output files are not committed (`data/eval` is gitignored). To reproduce the numbers, run extract on the same files, then `crp eval --method text`.
+
+Limits:
+
+- The pages are hard cases picked on purpose, not a random sample, so this is not an error rate
+  for the dataset.
+- The rule was settled after the first run showed the difference. The extractor did not change.
+- The draft was checked against page images with Claude, and 20 rows were spot-checked by hand.
+- Only the text method was scored.
 
 ## Running without Docker
 

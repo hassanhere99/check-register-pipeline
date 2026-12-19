@@ -1,9 +1,10 @@
 # Gold set
 
-`gold_rows.csv` holds payment rows typed by hand from real PDFs. It is the only thing that tells
-us how right the extraction is, so every row has to be correct. It is committed with a header
-only. Add rows yourself from the PDFs in `data/raw/`. Never add rows you did not read off a page.
-`pages_plan.csv` lists about 17 pages worth labelling first, and why (decision 49).
+`gold_rows.csv` holds payment rows read off real PDF pages. It is the only thing that tells
+us how right the extraction is, so every row has to be correct. It holds four pages so far,
+drafted with `crp gold draft` and checked against page images with Claude, with 20 rows
+spot-checked by hand. Add more from the PDFs in `data/raw/`. Never add rows you did not read off
+a page. `pages_plan.csv` lists about 17 pages worth labelling first, and why (decision 49).
 
 ## Columns
 
@@ -38,6 +39,11 @@ with its line number and what to change.
    **Do not shorten a vendor**: Cass cuts vendors at 23 characters in the PDF itself, copy what
    is printed (`AMERICAN FIRE PROTECTIO`). If a register prints a longer name than the extractor
    keeps, the extractor's `vendor_truncated` rows are compared with the start of your name.
+   **One exception, letter-spaced names** (decisions 54 and 79): a run of 4 or more single letters
+   separated by spaces is typed as one word. The page shows `T C S D U`; type `TCSDU`, so the dataset
+   holds the name as it would be searched. Three or fewer letters (`J K SMITH`, `A B C SUPPLY`)
+   stay apart. `crp gold draft` already writes this one joined, because `pdftotext -layout`
+   closes the gaps.
 4. Amounts: `1234.50`, not `$1,234.5`. A credit or return printed with a minus is negative:
    `-250.00`.
 5. **Voids.** The Cass register prints a voided check with a `V` after the check number

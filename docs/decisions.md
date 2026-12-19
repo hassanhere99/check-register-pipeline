@@ -725,3 +725,18 @@ Options considered:
 - Print a warning with the install hint and exit 2 (an unusable environment, like a missing gold file), unless `--no-totals` says the comparison is not wanted.
 
 Chosen: the third. The per-page lines are still printed. `crp gold draft` already stopped; its message now gives the install hint (`brew install poppler`, `apt install poppler-utils`, or Docker). The tests that read a real page with `pdftotext` are skipped when it is missing, like the OCR tests without `tesseract`.
+
+## Gold set: first labelled pages
+
+### 79. A letter-spaced name is one word in the gold set too
+
+The first eval (4 pages, 126 payments) scored vendor accuracy and strict recall at 86.5%. All 17 differences were one vendor: the gold was typed as printed (`T C S D U`) and the extractor joins the letters (decision 54).
+
+Options considered:
+- Change the extractor to keep the spaces: `vendor_name` matches the page, but the dataset then holds `T C S D U`, which a search for `TCSDU` does not find. It undoes decision 54 and changes the `row_id` of those 17 rows.
+- Keep the printed text in its own field: nothing is lost, but a new column has to go through staging, finalize and export, for one vendor so far.
+- Settle the gold rule: a run of 4 or more single letters separated by spaces, like `T C S D U`, is typed as one word. Three or fewer letters stay apart.
+
+Chosen: the third. The dataset should hold the name as it would be searched, and the extractor already does that.
+
+Cost: these names are no longer "exactly as printed" in gold, so `crp eval` cannot tell a right join from a wrong one for such a run. The rule was settled after the first result was seen, so the later score is not a new test of the extractor. `crp gold draft` cannot show this kind of disagreement: `pdftotext -layout` closes the gaps the same way, so the draft already says `TCSDU` and a labeller who reads only the draft sees nothing to fix. It was found by checking the page image.

@@ -27,8 +27,8 @@ from the gold pages.
 
 ## Building the gold set
 
-`data/gold/gold_rows.csv` is committed with a header only. `data/gold/pages_plan.csv` lists about
-17 pages worth labelling first, and why (decision 49).
+`data/gold/gold_rows.csv` holds the pages labelled so far (four). `data/gold/pages_plan.csv` lists
+about 17 pages worth labelling first, and why (decision 49).
 
 1. Run `crp extract --method text` (and `ocr` / `llm` if you compare them), then `crp validate`.
 2. `crp gold draft --file <sha or prefix> --page 3 --page 9` pre-fills a CSV per page from raw
@@ -36,7 +36,8 @@ from the gold pages.
    remove `UNVERIFIED`, and append the rows to `data/gold/gold_rows.csv`. Label every payment
    line on a page, or none of it.
 3. Copy values exactly as printed (Cass cuts vendors at 23 characters, copy the cut), amounts with
-   2 decimals. A void is the printed amount with `void` in notes (decision 50).
+   2 decimals. A void is the printed amount with `void` in notes (decision 50). A letter-spaced
+   name is typed as one word (decision 79).
 4. `crp gold check` lists bad lines and, where the page prints a total under each check (Potter),
    whether your rows add up to it. Without `pdftotext` it exits with 2; `--no-totals` skips that
    comparison (decision 78).
