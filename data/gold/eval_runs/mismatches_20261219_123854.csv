@@ -1,0 +1,18 @@
+method,kind,field,source_sha256,page,gold_payment_date,gold_check_number,gold_amount,gold_vendor_name,found_payment_date,found_check_number,found_amount,found_vendor_name
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,3,2020-09-15,192292,150.00,T C S D U,2020-09-15,192292,150.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,3,2020-09-15,192293,300.00,T C S D U,2020-09-15,192293,300.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,3,2020-09-15,192294,263.00,T C S D U,2020-09-15,192294,263.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,3,2020-09-15,192295,450.00,T C S D U,2020-09-15,192295,450.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,3,2020-09-15,192296,8.34,T C S D U,2020-09-15,192296,8.34,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192297,325.00,T C S D U,2020-09-15,192297,325.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192298,421.50,T C S D U,2020-09-15,192298,421.50,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192299,250.00,T C S D U,2020-09-15,192299,250.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192300,250.00,T C S D U,2020-09-15,192300,250.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192301,226.00,T C S D U,2020-09-15,192301,226.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192302,115.00,T C S D U,2020-09-15,192302,115.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192303,479.50,T C S D U,2020-09-15,192303,479.50,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192304,292.50,T C S D U,2020-09-15,192304,292.50,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192305,103.00,T C S D U,2020-09-15,192305,103.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192306,343.50,T C S D U,2020-09-15,192306,343.50,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192307,225.00,T C S D U,2020-09-15,192307,225.00,TCSDU
+text,wrong_field,vendor_name,b0ef26e0e631ed04b740d2d96fe8110f7d6ce44d2c3ab217c53e1ae2fe14d7d7,4,2020-09-15,192308,489.00,T C S D U,2020-09-15,192308,489.00,TCSDU

@@ -1,0 +1,3 @@
+method,gold_pages,pages,gold_rows,found_rows,matched,missing,extra,recall,strict_recall,precision,acc_payment_date,acc_check_number,acc_amount,acc_vendor_name,check_number_leading_zero_only,gold_voids,found_voids,cost_per_page,cost_unit,tokens_per_page,model
+text,4,4,126,126,126,0,0,100.0%,86.5%,100.0%,100.0%,100.0%,100.0%,86.5%,0,4,4,~0,"compute only, no API",,
+tiered_estimate,4,4,126,126,126,0,0,100.0%,86.5%,100.0%,100.0%,100.0%,100.0%,86.5%,0,4,4,n/a,,,
